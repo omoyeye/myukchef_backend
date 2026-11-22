@@ -2,7 +2,7 @@ import { Router } from "express";
 import { db } from "../db";
 import { orderItems, orders, reviews, users, products } from "../db/schema";
 import { eq, desc, gte, and } from "drizzle-orm";
-import { getUserId } from "../lib/auth";
+import { getUserId, isAdmin } from "../lib/auth";
 import { CONTACT_BLOCKED_MESSAGE, hasContactDetails } from "../lib/contactGuard";
 
 const router = Router();
@@ -115,7 +115,7 @@ router.get("/admin/all", async (req, res) => {
         if (!userId) return res.status(401).json({ error: "Unauthorized" });
 
         const [user] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
-        if (!user || user.role !== 'admin') return res.status(403).json({ error: "Forbidden" });
+        if (!user || !(await isAdmin(user.id, "reviews"))) return res.status(403).json({ error: "Forbidden" });
 
         const allReviews = await db.select({
             id: reviews.id,
@@ -145,7 +145,7 @@ router.patch("/:id/status", async (req, res) => {
         if (!userId) return res.status(401).json({ error: "Unauthorized" });
 
         const [user] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
-        if (!user || user.role !== 'admin') return res.status(403).json({ error: "Forbidden" });
+        if (!user || !(await isAdmin(user.id, "reviews"))) return res.status(403).json({ error: "Forbidden" });
 
         const { id } = req.params;
         const { status } = req.body;
@@ -169,7 +169,7 @@ router.delete("/:id", async (req, res) => {
         if (!userId) return res.status(401).json({ error: "Unauthorized" });
 
         const [user] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
-        if (!user || user.role !== 'admin') return res.status(403).json({ error: "Forbidden" });
+        if (!user || !(await isAdmin(user.id, "reviews"))) return res.status(403).json({ error: "Forbidden" });
 
         const { id } = req.params;
 

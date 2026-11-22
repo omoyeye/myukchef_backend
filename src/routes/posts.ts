@@ -52,7 +52,7 @@ router.post("/", requireAuth, rateLimit(10, 60_000), async (req, res, next) => {
 router.get("/:id", async (req, res, next) => {
     try {
         const userId = getUserId(req);
-        res.json(await getPost(userId, id(req.params.id), userId ? await isAdmin(userId) : false));
+        res.json(await getPost(userId, id(req.params.id), userId ? await isAdmin(userId, "videos") : false));
     } catch (e) { next(e); }
 });
 
@@ -70,7 +70,7 @@ router.post("/:id/comments", requireAuth, rateLimit(20, 60_000), async (req, res
 router.delete("/:id/comments/:commentId", requireAuth, async (req, res, next) => {
     try {
         const userId = getUserId(req);
-        await removeComment(userId, id(req.params.commentId), await isAdmin(userId));
+        await removeComment(userId, id(req.params.commentId), await isAdmin(userId, "videos"));
         res.status(204).end();
     } catch (e) { next(e); }
 });

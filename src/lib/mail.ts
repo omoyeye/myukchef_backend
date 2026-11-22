@@ -23,7 +23,7 @@ export async function sendEmail({ senderName, to, subject, html, replyTo }: Emai
     const { apiKey, senderEmail } = await getBrevo();
     if (!apiKey) {
         console.warn(`No Brevo API key set. Email skipped: ${subject}`);
-        return;
+        return false;
     }
     const response = await fetch(BREVO_EMAIL_URL, {
         method: "POST",
@@ -41,6 +41,7 @@ export async function sendEmail({ senderName, to, subject, html, replyTo }: Emai
         const detail = await response.json().catch(() => null) as { code?: string; message?: string } | null;
         throw new Error(`Brevo refused the email (${response.status}): ${detail?.message ?? detail?.code ?? "no details"}`);
     }
+    return true;
 }
 
 const escapeHtml = (text: unknown) => String(text ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -120,13 +121,30 @@ export const sendNotificationEmail = async (to: string, title: string, message: 
 /** Sends a template that only goes by email (welcome, password reset and so on). */
 export async function sendTemplateEmail(key: string, to: string, vars: Record<string, unknown>, opts: { button?: { label: string; url: string }; extraHtml?: string; senderName?: string; replyTo?: string } = {}) {
     const c = await resolveContent(key, vars);
-    if (!c.channels.email) return;
+    if (!c.channels.email) return false;
     const b = await getBrand();
     const html = await brandedHtml({ heading: c.emailSubject, body: c.emailBody, button: opts.button, extraHtml: opts.extraHtml });
     return sendEmail({ senderName: opts.senderName ?? b.name, to, subject: c.emailSubject, html, replyTo: opts.replyTo });
 }
 
 const first = (name: string) => name.trim().split(/\s+/)[0] || "there";
+
+/**
+ * A new admin's sign-in details: the link, their username (email) and a temporary password, with a
+ * reminder to set their own password and complete their profile within 24 hours. The details sit in
+ * a fixed box under the (editable) message, so a template change can never leave them out.
+ */
+export async function sendStaffInviteEmail(to: string, opts: { name: string; roleName: string; password: string; dueAt: Date }) {
+    const loginUrl = `${SITE_URL}/admin/login`;
+    const dueBy = opts.dueAt.toLocaleString("en-GB", { weekday: "long", day: "numeric", month: "long", hour: "2-digit", minute: "2-digit", timeZone: "Europe/London" });
+    const row = (label: string, value: string, mono = false) => `<tr><td style="padding:8px 12px;color:#6b7280;font-size:13px;width:140px;">${label}</td><td style="padding:8px 12px;font-size:15px;font-weight:700;${mono ? "font-family:Consolas,Menlo,monospace;letter-spacing:1px;" : ""}">${escapeHtml(value)}</td></tr>`;
+    const extraHtml = `<table role="presentation" style="width:100%;border-collapse:collapse;background:#FEF3EC;border:1px solid #FBD5BF;border-radius:12px;margin:16px 0;">
+        ${row("Sign-in page", loginUrl)}${row("Username", to)}${row("Temporary password", opts.password, true)}${row("Your role", opts.roleName)}${row("Complete by", dueBy)}
+    </table>
+    <p style="font-size:13px;color:#374151;">When you first sign in, you'll be asked to choose your own password and complete your profile. If you don't do this within 24 hours, this invite expires and your Super Admin will need to send a new one.</p>
+    <p style="font-size:12px;color:#6b7280;">Keep these details private. MYUKCHEF will never ask you for your password.</p>`;
+    return (await sendTemplateEmail("account.staff_invite", to, { firstName: first(opts.name), roleName: opts.roleName, dueBy }, { button: { label: "Sign in to MYUKCHEF", url: loginUrl }, extraHtml })) === true;
+}
 
 export const sendWelcomeEmail = (to: string, name: string) =>
     sendTemplateEmail("account.welcome", to, { firstName: first(name) }, { button: { label: "Find something to eat", url: `${SITE_URL}/menu` } });

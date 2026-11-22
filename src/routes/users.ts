@@ -1,11 +1,13 @@
 import { Router } from "express";
 import bcrypt from "bcrypt";
 import crypto from "crypto";
-import { and, count, desc, eq, like, ne, or } from "drizzle-orm";
+import { and, count, desc, eq, isNull, like, ne, or } from "drizzle-orm";
 import { db } from "../db";
 import { chefs, users } from "../db/schema";
 import { erasePersonalData, openCommitments } from "../lib/accountData";
-import { getUserId, isValidEmail, MIN_PASSWORD_LENGTH, normaliseEmail, requireAdmin } from "../lib/auth";
+import { getUserId, isAdmin, isValidEmail, MIN_PASSWORD_LENGTH, normaliseEmail, requireAdmin } from "../lib/auth";
+
+const TEAM_ONLY = "Admins are added and changed under Settings, Team and roles, by a Super Admin.";
 
 const router = Router();
 router.use(requireAdmin);
@@ -16,7 +18,7 @@ const SAFE_COLUMNS = {
 };
 
 async function adminCount() {
-    const [row] = await db.select({ n: count() }).from(users).where(eq(users.role, "admin"));
+    const [row] = await db.select({ n: count() }).from(users).where(and(eq(users.role, "admin"), isNull(users.adminRoleId), isNull(users.adminSuspendedAt)));
     return row.n;
 }
 
@@ -41,6 +43,7 @@ router.post("/", async (req, res, next) => {
         const email = normaliseEmail(String(req.body.email ?? ""));
         if (!name || !isValidEmail(email)) return res.status(400).json({ error: "A name and valid email are required" });
         if (!ROLES.includes(role)) return res.status(400).json({ error: "Invalid role" });
+        if (role === "admin") return res.status(400).json({ error: TEAM_ONLY });
         if (password && String(password).length < MIN_PASSWORD_LENGTH) {
             return res.status(400).json({ error: `Password must be at least ${MIN_PASSWORD_LENGTH} characters` });
         }
@@ -66,6 +69,9 @@ router.put("/:id", async (req, res, next) => {
         const email = req.body.email !== undefined ? normaliseEmail(String(req.body.email)) : existing.email;
         if (!isValidEmail(email)) return res.status(400).json({ error: "Invalid email format" });
         if (role !== undefined && !ROLES.includes(role)) return res.status(400).json({ error: "Invalid role" });
+        // Admin accounts are managed in Team and roles; only a Super Admin may touch them here.
+        if (role !== undefined && (role === "admin") !== (existing.role === "admin")) return res.status(400).json({ error: TEAM_ONLY });
+        if (existing.role === "admin" && !(await isAdmin(getUserId(req)))) return res.status(403).json({ error: TEAM_ONLY });
         if (password && String(password).length < MIN_PASSWORD_LENGTH) {
             return res.status(400).json({ error: `Password must be at least ${MIN_PASSWORD_LENGTH} characters` });
         }
@@ -98,7 +104,8 @@ router.delete("/:id", async (req, res, next) => {
 
         const [existing] = await db.select().from(users).where(eq(users.id, id)).limit(1);
         if (!existing) return res.status(404).json({ error: "User not found" });
-        if (existing.role === "admin" && (await adminCount()) <= 1) {
+        if (existing.role === "admin" && !(await isAdmin(getUserId(req)))) return res.status(403).json({ error: TEAM_ONLY });
+        if (existing.role === "admin" && existing.adminRoleId === null && (await adminCount()) <= 1) {
             return res.status(400).json({ error: "You can't remove the last admin" });
         }
 

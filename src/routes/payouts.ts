@@ -95,7 +95,7 @@ router.post("/me/connect", requireAuth, async (req, res, next) => {
 // GET /payouts/invoices/:id: one invoice or receipt, for its chef or a Super Admin
 router.get("/invoices/:id", requireAuth, async (req, res, next) => {
     try {
-        const admin = await isAdmin(getUserId(req));
+        const admin = await isAdmin(getUserId(req), "orders");
         const [chef] = await db.select({ id: chefs.id }).from(chefs).where(eq(chefs.userId, getUserId(req))).limit(1);
         res.json(await invoiceForViewer(Number(req.params.id), { chefId: chef?.id ?? null, admin }));
     } catch (error) { next(error); }

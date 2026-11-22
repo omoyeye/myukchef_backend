@@ -17,8 +17,54 @@ export const users = mysqlTable("users", {
     referralCode: varchar("referral_code", { length: 12 }),
     referredBy: int("referred_by"),
     referralRewardedAt: timestamp("referral_rewarded_at"),
+    // Admin team. An admin with no role is a Super Admin; staff admins get a named role of menus.
+    adminRoleId: int("admin_role_id"),
+    adminSuspendedAt: timestamp("admin_suspended_at"),
+    // New staff sign in with an emailed temporary password, then set their own and complete their
+    // profile before profileDueAt (24 hours), or the invite expires.
+    mustChangePassword: boolean("must_change_password").default(false).notNull(),
+    profileDueAt: timestamp("profile_due_at"),
+    profileCompletedAt: timestamp("profile_completed_at"),
+    invitedBy: int("invited_by"),
+    phone: varchar("phone", { length: 30 }),
+    jobTitle: varchar("job_title", { length: 80 }),
     createdAt: timestamp("created_at").defaultNow().notNull(),
 }, (t) => ({ byReferral: index("users_referral_idx").on(t.referralCode) }));
+
+/** A named set of admin menus, given to staff admins by the Super Admin. */
+export const adminRoles = mysqlTable("admin_roles", {
+    id: int("id").autoincrement().primaryKey(),
+    name: varchar("name", { length: 80 }).notNull(),
+    description: varchar("description", { length: 300 }),
+    permissions: json("permissions").$type<string[]>().default([]),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+});
+
+/** Team chat between admins: one-to-one or a named group. Super Admins can read every conversation. */
+export const staffThreads = mysqlTable("staff_threads", {
+    id: int("id").autoincrement().primaryKey(),
+    title: varchar("title", { length: 120 }), // set for groups; one-to-one chats show the other person's name
+    isGroup: boolean("is_group").default(false).notNull(),
+    createdBy: int("created_by").references(() => users.id),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+    lastMessageAt: timestamp("last_message_at").defaultNow().notNull(),
+});
+
+export const staffThreadMembers = mysqlTable("staff_thread_members", {
+    id: int("id").autoincrement().primaryKey(),
+    threadId: int("thread_id").references(() => staffThreads.id, { onDelete: "cascade" }).notNull(),
+    userId: int("user_id").references(() => users.id, { onDelete: "cascade" }).notNull(),
+    lastReadAt: timestamp("last_read_at"),
+    joinedAt: timestamp("joined_at").defaultNow().notNull(),
+}, (t) => ({ oneEach: unique("staff_thread_member_unique").on(t.threadId, t.userId), byUser: index("staff_thread_members_user").on(t.userId) }));
+
+export const staffMessages = mysqlTable("staff_messages", {
+    id: int("id").autoincrement().primaryKey(),
+    threadId: int("thread_id").references(() => staffThreads.id, { onDelete: "cascade" }).notNull(),
+    senderId: int("sender_id").references(() => users.id).notNull(),
+    body: text("body").notNull(),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+}, (t) => ({ byThread: index("staff_messages_thread").on(t.threadId, t.id) }));
 
 /** One day's opening times, in UK time, as "HH:MM". */
 export interface DayHours { open: boolean; from: string; to: string }
@@ -64,6 +110,9 @@ export const chefs = mysqlTable("chefs", {
     ordersPaused: boolean("orders_paused").default(false).notNull(),
     // How much warning the chef needs before an order is due, unless a dish says otherwise.
     noticeHours: int("notice_hours").default(1).notNull(),
+    // The chef's usual cooking time for an order, in minutes, shown to customers. Empty uses MYUKCHEF's.
+    prepMinMinutes: int("prep_min_minutes"),
+    prepMaxMinutes: int("prep_max_minutes"),
     // Set by an admin after checking the Food Standards Agency listing, never by the chef.
     hygieneRating: int("hygiene_rating"),
     agreementAcceptedAt: timestamp("agreement_accepted_at"),

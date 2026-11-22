@@ -476,7 +476,7 @@ router.post("/quotes/:quoteId/messages", requireAuth, rateLimit(30, 60_000), asy
     const [event] = await db.select().from(events).where(eq(events.id, quote.eventId)).limit(1);
     const userId = getUserId(req);
     const [chef] = await db.select({ id: chefs.id }).from(chefs).where(eq(chefs.userId, userId)).limit(1);
-    const role = event?.userId === userId ? "customer" : chef?.id === quote.chefId ? "chef" : (await isAdmin(userId)) ? "admin" : null;
+    const role = event?.userId === userId ? "customer" : chef?.id === quote.chefId ? "chef" : (await isAdmin(userId, "events")) ? "admin" : null;
     if (!role) return res.status(404).json({ error: "Quote not found" });
     const body = text(req.body.body, 1000);
     if (!body) throw badRequest("Please write a message");

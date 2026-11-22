@@ -45,7 +45,7 @@ async function loadPlan(req: Request): Promise<{ plan: Plan; role: Role }> {
     if (!plan) throw notFound();
     const userId = getUserId(req);
     if (plan.userId === userId) return { plan, role: "customer" };
-    if (await isAdmin(userId)) return { plan, role: "admin" };
+    if (await isAdmin(userId, "meal-plans")) return { plan, role: "admin" };
     const chef = await chefForUser(userId);
     if (chef && chef.id === plan.chefId) return { plan, role: "chef" };
     throw notFound();

@@ -26,7 +26,7 @@ router.get("/", async (req, res) => {
     try {
         const rows = await db.select({ product: products }).from(products);
         // Dishes stay off sale until their allergens are confirmed. Admins still see them to fix them.
-        const admin = await isAdmin(getUserId(req));
+        const admin = await isAdmin(getUserId(req), "menu");
         // A dish cooked by a chef follows that chef's rules: allowed to sell, opening times and notice.
         const sellers = await sellingChefs();
         const everyChef = admin ? new Map((await db.select().from(chefs)).map((c) => [c.id, c])) : sellers;
@@ -52,7 +52,7 @@ router.get("/:id", async (req, res) => {
         const { id } = req.params;
         const [row] = await db.select({ product: products, chef: chefBrief }).from(products).leftJoin(chefs, eq(products.chefId, chefs.id)).where(eq(products.id, id)).limit(1);
 
-        if (row && (row.product.allergensDeclared || (await isAdmin(getUserId(req))))) {
+        if (row && (row.product.allergensDeclared || (await isAdmin(getUserId(req), "menu")))) {
             const [chef] = row.product.chefId !== null ? await db.select().from(chefs).where(eq(chefs.id, row.product.chefId)).limit(1) : [];
             return res.json({ ...row.product, noticeHours: chef?.noticeHours ?? 0, chef: chef ? chefForMenu(chef) : row.chef });
         }
@@ -87,7 +87,7 @@ router.post("/", async (req, res) => {
         if (!userId) return res.status(401).json({ error: "Unauthorized" });
 
         const [user] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
-        if (!user || user.role !== 'admin') {
+        if (!user || !(await isAdmin(user.id, "menu"))) {
             return res.status(403).json({ error: "Forbidden: Admins only" });
         }
 
@@ -136,7 +136,7 @@ router.put("/:id", async (req, res) => {
         if (!userId) return res.status(401).json({ error: "Unauthorized" });
 
         const [user] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
-        if (!user || user.role !== 'admin') {
+        if (!user || !(await isAdmin(user.id, "menu"))) {
             return res.status(403).json({ error: "Forbidden: Admins only" });
         }
 
@@ -184,7 +184,7 @@ router.delete("/:id", async (req, res) => {
         if (!userId) return res.status(401).json({ error: "Unauthorized" });
 
         const [user] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
-        if (!user || user.role !== 'admin') {
+        if (!user || !(await isAdmin(user.id, "menu"))) {
             return res.status(403).json({ error: "Forbidden: Admins only" });
         }
 

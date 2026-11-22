@@ -89,7 +89,8 @@ const env = {
     await new Promise((res) => setTimeout(res, 500));
     try { fs.rmSync(work, { recursive: true, force: true }); } catch { /* temp files, cleaned up by the system later */ }
     const drop = await mysql.createConnection({ host: parsed.hostname, port: Number(parsed.port || 3306), user: decodeURIComponent(parsed.username), password: decodeURIComponent(parsed.password) });
-    await drop.query(`DROP DATABASE IF EXISTS \`${dbName}\``);
+    // KEEP_TEST_DB=1 leaves the data in place (for demos and screenshots).
+    if (process.env.KEEP_TEST_DB !== "1") await drop.query(`DROP DATABASE IF EXISTS \`${dbName}\``);
     await drop.end();
     console.log(failed ? `\n${failed} test file(s) failed` : "\nAll integration tests passed");
     process.exit(failed ? 1 : 0);

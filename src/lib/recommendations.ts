@@ -5,6 +5,7 @@ import { z } from "zod";
 import { db } from "../db";
 import { chefProducts, chefs, products } from "../db/schema";
 import { milesBetween, publicArea } from "./geo";
+import { getClaudeKey } from "./integrations";
 
 export const EVENT_OCCASIONS = ["celebration", "corporate", "wedding", "private_dinner"] as const;
 const OCCASIONS = ["weeknight", "date_night", "family", ...EVENT_OCCASIONS] as const;
@@ -190,31 +191,44 @@ function buildUserMessage(input: RecommendationRequest, candidates: ReturnType<t
     });
 }
 
-let gatewayClient: Anthropic | null = null;
-function getGatewayClient() {
-    const apiKey = process.env.AI_GATEWAY_API_KEY;
-    if (!apiKey) return null;
-    gatewayClient ??= new Anthropic({
-        apiKey,
-        baseURL: process.env.AI_GATEWAY_BASE_URL || "https://ai-gateway.vercel.sh",
-        timeout: 30_000,
-        maxRetries: 1,
-    });
-    return gatewayClient;
+const MODEL = "claude-opus-5-5";
+
+/**
+ * Claude, with the same API key the Super Admin saves under Payments and keys (or ANTHROPIC_API_KEY
+ * on the server). A Vercel AI Gateway key (AI_GATEWAY_API_KEY) still works when no Claude key is set.
+ */
+let cached: { key: string; client: Anthropic; direct: boolean } | null = null;
+async function getModelClient() {
+    const claudeKey = await getClaudeKey().catch(() => "");
+    const key = claudeKey || process.env.AI_GATEWAY_API_KEY || "";
+    if (!key) return null;
+    const direct = !!claudeKey;
+    if (cached?.key !== key) {
+        cached = {
+            key,
+            direct,
+            client: new Anthropic(direct
+                ? { apiKey: key, timeout: 30_000, maxRetries: 1 }
+                : { apiKey: key, baseURL: process.env.AI_GATEWAY_BASE_URL || "https://ai-gateway.vercel.sh", timeout: 30_000, maxRetries: 1 }),
+        };
+    }
+    return cached;
 }
 
-async function askModel(client: Anthropic, input: RecommendationRequest, candidates: ReturnType<typeof eligibleCandidates>): Promise<ModelOutput> {
-    const response = await client.messages.create({
-        model: process.env.AI_GATEWAY_MODEL || "anthropic/claude-opus-5.5",
+async function askModel(model: { client: Anthropic; direct: boolean }, input: RecommendationRequest, candidates: ReturnType<typeof eligibleCandidates>): Promise<ModelOutput> {
+    const request = {
         max_tokens: 16000,
         system: SYSTEM_PROMPT,
-        output_config: {
-            effort: "low",
-            format: { type: "json_schema", schema: OUTPUT_JSON_SCHEMA },
-        },
-        messages: [{ role: "user", content: buildUserMessage(input, candidates) }],
-    });
+        // A quick ranking task: low effort keeps it fast and cheap.
+        output_config: { effort: "low" as const, format: { type: "json_schema" as const, schema: OUTPUT_JSON_SCHEMA } },
+        messages: [{ role: "user" as const, content: buildUserMessage(input, candidates) }],
+    };
+    const response = model.direct
+        // Straight to Claude: if it declines, Anthropic retries on a suitable model in the same call.
+        ? await model.client.beta.messages.create({ ...request, model: MODEL, betas: ["server-side-fallback-2026-07-01"], fallbacks: "default" })
+        : await model.client.messages.create({ ...request, model: process.env.AI_GATEWAY_MODEL || "anthropic/claude-opus-5.5" });
 
+    // A refusal or a cut-off answer falls back to the plain ranking (see getRecommendations).
     if (response.stop_reason !== "end_turn") {
         throw new Error(`Model stopped early: ${response.stop_reason}`);
     }
@@ -263,11 +277,11 @@ export async function getRecommendations(input: RecommendationRequest) {
     }
 
     // Dietary and allergy details only go to the AI service with the customer's agreement.
-    const client = input.aiConsent ? getGatewayClient() : null;
+    const model = input.aiConsent ? await getModelClient() : null;
     let output: ModelOutput | null = null;
-    if (client) {
+    if (model) {
         try {
-            output = await askModel(client, input, candidates);
+            output = await askModel(model, input, candidates);
         } catch (error) {
             console.error("AI recommendation failed, using fallback ranking:", error);
         }

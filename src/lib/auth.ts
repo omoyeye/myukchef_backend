@@ -3,6 +3,7 @@ import { NextFunction, Request, Response } from "express";
 import { eq } from "drizzle-orm";
 import { db } from "../db";
 import { users } from "../db/schema";
+import { accessOf, allows, areaFor } from "./adminAccess";
 
 declare global {
     // eslint-disable-next-line @typescript-eslint/no-namespace
@@ -89,17 +90,26 @@ export function requireAuth(req: Request, res: Response, next: NextFunction) {
     next();
 }
 
-export async function isAdmin(userId: number) {
+/**
+ * Whether this person may use an admin area (a menu key such as "orders"). Super Admins may use
+ * everything; staff admins only the menus in their role. With no area, only Super Admins pass.
+ */
+export async function isAdmin(userId: number, area?: string | string[]) {
     if (!userId) return false;
-    const [user] = await db.select({ role: users.role }).from(users).where(eq(users.id, userId)).limit(1);
-    return user?.role === "admin";
+    const access = await accessOf(userId);
+    return area ? allows(access, area) : access.isSuper;
 }
 
-/** The role is read from the database each time, so a demoted admin loses access at once. */
+/**
+ * Admin-only API calls. Access is read from the database each time, so a change of role or a
+ * suspension takes effect at once. Staff admins pass only for the menus in their role.
+ */
 export async function requireAdmin(req: Request, res: Response, next: NextFunction) {
     try {
         if (!req.userId) return res.status(401).json({ error: "Please sign in" });
-        if (!(await isAdmin(req.userId))) return res.status(403).json({ error: "Forbidden: Admins only" });
+        const access = await accessOf(req.userId);
+        if (!access.isAdmin) return res.status(403).json({ error: access.suspended ? "Your admin access is suspended. Please contact your Super Admin." : "Forbidden: Admins only" });
+        if (!allows(access, areaFor(req.method, req.originalUrl))) return res.status(403).json({ error: "Your role doesn't include this. Ask your Super Admin for access." });
         next();
     } catch (error) {
         next(error);

@@ -232,7 +232,7 @@ router.get("/", async (req, res) => {
 router.get("/admin/all", async (req, res) => {
     try {
         const userId = getUserId(req);
-        if (!userId || !(await isAdmin(userId))) return res.status(403).json({ error: "Forbidden" });
+        if (!userId || !(await isAdmin(userId, ["chefs", "dashboard"]))) return res.status(403).json({ error: "Forbidden" });
         const all = await db.select().from(chefs).orderBy(desc(chefs.createdAt));
         const details = await db.select().from(chefCompliance);
         res.json(all.map((chef) => {
@@ -271,11 +271,25 @@ router.put("/me", async (req, res) => {
         const { displayName, bio, specialty, avatar, coverImage, phone, location, yearsExperience, isAvailableForEvents, eventRate, serviceRadiusMiles, acceptsMealPlans } = req.body;
         const notice = req.body.noticeHours !== undefined ? Number(req.body.noticeHours) : chef.noticeHours;
         if (!Number.isInteger(notice) || notice < 0 || notice > 168) return res.status(400).json({ error: "Notice must be between 0 hours and 7 days." });
+        // Estimated preparation time: both empty (use MYUKCHEF's), or 5 minutes to 10 hours with the first no more than the second.
+        let prep: { prepMinMinutes: number | null; prepMaxMinutes: number | null } | null = null;
+        if (req.body.prepMinMinutes !== undefined || req.body.prepMaxMinutes !== undefined) {
+            const read = (v: unknown) => (v === null || v === "" || v === undefined ? null : Number(v));
+            // A field that's sent (even empty) replaces the saved one; one that isn't keeps it.
+            const min = read(req.body.prepMinMinutes !== undefined ? req.body.prepMinMinutes : chef.prepMinMinutes);
+            const max = read(req.body.prepMaxMinutes !== undefined ? req.body.prepMaxMinutes : chef.prepMaxMinutes);
+            if ((min === null) !== (max === null)) return res.status(400).json({ error: "Please give both preparation times, or neither." });
+            if (min !== null && max !== null && (!Number.isInteger(min) || !Number.isInteger(max) || min < 5 || max > 600 || min > max)) {
+                return res.status(400).json({ error: "Preparation time must be between 5 minutes and 10 hours, and the first number no bigger than the second." });
+            }
+            prep = { prepMinMinutes: min, prepMaxMinutes: max };
+        }
         await db.update(chefs).set({
             // When the chef cooks one-off orders.
             ...(req.body.openingHours !== undefined ? { openingHours: cleanOpeningHours(req.body.openingHours) } : {}),
             ...(req.body.ordersPaused !== undefined ? { ordersPaused: !!req.body.ordersPaused } : {}),
             noticeHours: notice,
+            ...(prep ?? {}),
             displayName: displayName ?? chef.displayName,
             bio: bio ?? chef.bio,
             ...storyAndVideo(req.body, chef),
@@ -304,7 +318,7 @@ router.put("/me", async (req, res) => {
 router.patch("/:id/status", async (req, res) => {
     try {
         const userId = getUserId(req);
-        if (!userId || !(await isAdmin(userId))) return res.status(403).json({ error: "Forbidden" });
+        if (!userId || !(await isAdmin(userId, "chefs"))) return res.status(403).json({ error: "Forbidden" });
         const chefId = Number(req.params.id);
         const { status, rejectionReason } = req.body;
         if (!["pending", "approved", "suspended", "rejected"].includes(status)) {
@@ -333,7 +347,7 @@ router.patch("/:id/status", async (req, res) => {
 router.delete("/:id", async (req, res) => {
     try {
         const userId = getUserId(req);
-        if (!userId || !(await isAdmin(userId))) return res.status(403).json({ error: "Forbidden" });
+        if (!userId || !(await isAdmin(userId, "chefs"))) return res.status(403).json({ error: "Forbidden" });
         const chefId = Number(req.params.id);
         const [chef] = await db.select().from(chefs).where(eq(chefs.id, chefId)).limit(1);
         if (!chef) return res.status(404).json({ error: "Chef not found" });
@@ -535,7 +549,7 @@ router.get("/credentials/:id/document", async (req, res, next) => {
         if (!userId) return res.status(401).json({ error: "Please sign in" });
         const [row] = await db.select().from(chefCredentials).where(eq(chefCredentials.id, Number(req.params.id))).limit(1);
         const chef = await getChefByUserId(userId);
-        if (!row || !(chef?.id === row.chefId || (await isAdmin(userId)))) return res.status(404).json({ error: "Not found" });
+        if (!row || !(chef?.id === row.chefId || (await isAdmin(userId, "chefs")))) return res.status(404).json({ error: "Not found" });
         const file = privateFilePath(row.document);
         if (!file || !fs.existsSync(file)) return res.status(404).json({ error: "No copy on file" });
         res.setHeader("Cache-Control", "private, no-store");
@@ -636,7 +650,7 @@ router.get("/admin/seller-report", requireAdmin, async (req, res) => {
 router.patch("/admin/products/:id/status", async (req, res) => {
     try {
         const userId = getUserId(req);
-        if (!userId || !(await isAdmin(userId))) return res.status(403).json({ error: "Forbidden" });
+        if (!userId || !(await isAdmin(userId, "chefs"))) return res.status(403).json({ error: "Forbidden" });
         const { id } = req.params;
         const { status } = req.body;
         if (!["pending", "approved", "rejected"].includes(status)) return res.status(400).json({ error: "Invalid status" });
@@ -656,7 +670,7 @@ router.patch("/admin/products/:id/status", async (req, res) => {
 router.get("/admin/products", async (req, res) => {
     try {
         const userId = getUserId(req);
-        if (!userId || !(await isAdmin(userId))) return res.status(403).json({ error: "Forbidden" });
+        if (!userId || !(await isAdmin(userId, ["chefs", "dashboard"]))) return res.status(403).json({ error: "Forbidden" });
         const rows = await db.select({ product: chefProducts, chef: chefs })
             .from(chefProducts)
             .innerJoin(chefs, eq(chefProducts.chefId, chefs.id))

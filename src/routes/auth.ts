@@ -7,6 +7,7 @@ import { db } from "../db";
 import { users, notifications, passwordResetTokens } from "../db/schema";
 import { sendWelcomeEmail, sendPasswordResetEmail } from "../lib/mail";
 import { getUserId, isValidEmail, MIN_PASSWORD_LENGTH, normaliseEmail, signToken, requireAuth } from "../lib/auth";
+import { accessOf } from "../lib/adminAccess";
 import { erasePersonalData, exportUserData, openCommitments } from "../lib/accountData";
 import { rateLimit } from "../lib/rateLimit";
 
@@ -19,10 +20,15 @@ const verifyLimit = rateLimit(20, 60_000, "Too many attempts. Please wait a minu
 
 const hashResetToken = (token: string) => crypto.createHash("sha256").update(token).digest("hex");
 
-const toSession = <T extends { id: number; password: string }>(user: T) => {
+/** What the apps know about the signed-in person. Admins also get their role and menus. */
+async function publicUser<T extends { id: number; role: string; password: string }>(user: T) {
     const { password: _password, ...safe } = user;
-    return { user: safe, token: signToken(user.id) };
-};
+    if (user.role !== "admin") return safe;
+    const access = await accessOf(user.id);
+    const u = user as unknown as { mustChangePassword?: boolean };
+    return { ...safe, isSuperAdmin: access.isSuper, adminRoleName: access.roleName, permissions: access.permissions, mustCompleteProfile: !!u.mustChangePassword };
+}
+const toSession = async <T extends { id: number; role: string; password: string }>(user: T) => ({ user: await publicUser(user), token: signToken(user.id) });
 
 // GET /auth/me
 router.get("/me", async (req, res) => {
@@ -33,8 +39,7 @@ router.get("/me", async (req, res) => {
         const [user] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
         if (!user) return res.status(401).json({ error: "Unauthorized" });
 
-        const { password: _password, ...safe } = user;
-        res.json({ user: safe });
+        res.json({ user: await publicUser(user) });
     } catch (error) {
         console.error("Auth me error:", error);
         res.status(500).json({ error: "Internal server error" });
@@ -73,7 +78,7 @@ router.post("/register", accountLimit, async (req, res) => {
             link: "/menu",
         }).catch((err: unknown) => console.error("Welcome notification failed:", err));
 
-        res.status(201).json(toSession(newUser));
+        res.status(201).json(await toSession(newUser));
     } catch (error) {
         console.error("Register error:", error);
         res.status(500).json({ error: "Internal server error" });
@@ -141,10 +146,48 @@ router.post("/login", loginLimit, async (req, res) => {
                 : "This account can't sign in here. Please use the correct sign-in page.";
             return res.status(403).json({ error: message });
         }
+        if (user.role === "admin") {
+            if (user.adminSuspendedAt) return res.status(403).json({ error: "Your admin access is suspended. Please contact your Super Admin." });
+            // New staff must finish setting up within 24 hours of their invite.
+            if (user.mustChangePassword && user.profileDueAt && user.profileDueAt.getTime() < Date.now()) {
+                return res.status(403).json({ error: "Your invite has expired. Please ask your Super Admin to send you a new one." });
+            }
+        }
 
-        res.json(toSession(user));
+        res.json(await toSession(user));
     } catch (error) {
         console.error("Login error:", error);
+        res.status(500).json({ error: "Internal server error" });
+    }
+});
+
+// POST /auth/complete-profile { name, phone, jobTitle, newPassword }: a new staff admin's first step
+router.post("/complete-profile", async (req, res) => {
+    try {
+        const userId = getUserId(req);
+        if (!userId) return res.status(401).json({ error: "Please sign in" });
+        const [user] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
+        if (!user || user.role !== "admin") return res.status(403).json({ error: "Only staff accounts complete a profile here" });
+        if (user.mustChangePassword && user.profileDueAt && user.profileDueAt.getTime() < Date.now()) return res.status(403).json({ error: "Your invite has expired. Please ask your Super Admin to send you a new one." });
+        const name = String(req.body?.name ?? "").trim().slice(0, 100);
+        const phone = String(req.body?.phone ?? "").trim().slice(0, 30);
+        const jobTitle = String(req.body?.jobTitle ?? "").trim().slice(0, 80) || null;
+        const newPassword = String(req.body?.newPassword ?? "");
+        if (name.length < 2) return res.status(400).json({ error: "Please enter your full name" });
+        if (phone.replace(/\D/g, "").length < 10) return res.status(400).json({ error: "Please enter a phone number we can reach you on" });
+        if (user.mustChangePassword) {
+            if (newPassword.length < MIN_PASSWORD_LENGTH) return res.status(400).json({ error: `Please choose a password of at least ${MIN_PASSWORD_LENGTH} characters` });
+            if (await bcrypt.compare(newPassword, user.password)) return res.status(400).json({ error: "Please choose a new password, not the temporary one" });
+        }
+        await db.update(users).set({
+            name, phone, jobTitle,
+            ...(newPassword ? { password: await bcrypt.hash(newPassword, 10) } : {}),
+            mustChangePassword: false, profileDueAt: null, profileCompletedAt: new Date(),
+        }).where(eq(users.id, userId));
+        const [fresh] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
+        res.json({ user: await publicUser(fresh) });
+    } catch (error) {
+        console.error("Complete profile error:", error);
         res.status(500).json({ error: "Internal server error" });
     }
 });

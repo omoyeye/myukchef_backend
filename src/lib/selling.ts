@@ -28,7 +28,11 @@ export async function sellingChefs(chefIds?: number[]) {
 
 export const chefTimes = (c: typeof chefs.$inferSelect): ChefTimes => ({ id: c.id, displayName: c.displayName, openingHours: c.openingHours ?? null, ordersPaused: c.ordersPaused, noticeHours: c.noticeHours });
 
+/** The chef's own estimated preparation time in minutes, or null to use MYUKCHEF's. */
+export const prepTimeOf = (c: { prepMinMinutes: number | null; prepMaxMinutes: number | null }) =>
+    c.prepMinMinutes != null && c.prepMaxMinutes != null ? { min: c.prepMinMinutes, max: c.prepMaxMinutes } : null;
+
 /** What menus show about the chef behind a dish. */
 export function chefForMenu(c: typeof chefs.$inferSelect, now = new Date()) {
-    return { id: c.id, displayName: c.displayName, avatar: c.avatar, noticeHours: c.noticeHours, ...availabilitySummary(chefTimes(c), now) };
+    return { id: c.id, displayName: c.displayName, avatar: c.avatar, noticeHours: c.noticeHours, prepTime: prepTimeOf(c), ...availabilitySummary(chefTimes(c), now) };
 }

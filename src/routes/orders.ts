@@ -124,7 +124,7 @@ router.get("/payment-config", async (_req, res, next) => {
 /** The customer (signed in, or holding the tracking link) or a Super Admin. */
 async function canManageOrder(req: Parameters<typeof getUserId>[0], order: typeof orders.$inferSelect, token: unknown) {
     const viewerId = getUserId(req);
-    return (!!order.trackingToken && token === order.trackingToken) || (!!viewerId && order.userId === viewerId) || (await isAdmin(viewerId));
+    return (!!order.trackingToken && token === order.trackingToken) || (!!viewerId && order.userId === viewerId) || (await isAdmin(viewerId, "orders"));
 }
 
 // POST /orders/:id/pay { t? }: sends the customer back to Stripe for an order they haven't paid yet
@@ -180,7 +180,7 @@ router.get("/stats", async (req, res) => {
         if (!userId) return res.status(401).json({ error: "Unauthorized" });
 
         const [user] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
-        if (!user || user.role !== 'admin') {
+        if (!user || !(await isAdmin(user.id, ["orders", "dashboard"]))) {
             return res.status(403).json({ error: "Forbidden: Admins only" });
         }
 
@@ -271,7 +271,7 @@ router.get("/:id", async (req, res) => {
         // for the customer, staff, or someone holding the order's private tracking link.
         const viewerId = getUserId(req);
         const hasLink = !!order.trackingToken && req.query.t === order.trackingToken;
-        const canSeeDetails = hasLink || (viewerId && order.userId === viewerId) || (await isAdmin(viewerId));
+        const canSeeDetails = hasLink || (viewerId && order.userId === viewerId) || (await isAdmin(viewerId, "orders"));
         const { deliveryAddress, deliveryLat, deliveryLng, courierLat, courierLng, courierUpdatedAt, trackingToken: _token, stripeSessionId: _session, stripePaymentIntentId: _intent, deliveryCode, deliveryCodeWaived, ...publicOrder } = order;
         const courierIsLive = order.status === "delivery" && !!courierUpdatedAt && Date.now() - new Date(courierUpdatedAt).getTime() < 30 * 60 * 1000;
         // A rough arrival time from the driver's position: road distance is about 1.3 times the straight
@@ -319,7 +319,7 @@ router.get("/", async (req, res) => {
         if (!userId) return res.status(401).json({ error: "Unauthorized" });
 
         const [user] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
-        if (!user || user.role !== 'admin') {
+        if (!user || !(await isAdmin(user.id, "orders"))) {
             return res.status(403).json({ error: "Forbidden: Admins only" });
         }
 
@@ -527,7 +527,7 @@ router.patch("/:id/courier-location", async (req, res, next) => {
         const id = Number(req.params.id);
         const [order] = await db.select({ id: orders.id, status: orders.status }).from(orders).where(eq(orders.id, id)).limit(1);
         if (!order) return res.status(404).json({ error: "Order not found" });
-        if (!(await isAdmin(userId))) {
+        if (!(await isAdmin(userId, "orders"))) {
             // A chef can share only while their own part of this order is out for delivery.
             const [chef] = await db.select({ id: chefs.id }).from(chefs).where(eq(chefs.userId, userId)).limit(1);
             const mine = chef && (await progressForOrder(order)).find((p) => p.chefId === chef.id);

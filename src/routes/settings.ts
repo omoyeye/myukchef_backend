@@ -16,7 +16,7 @@ const PRIVATE_KEYS = new Set(["admin_alert_email", "sms_sender", "event_commissi
 router.get("/", async (req, res) => {
     try {
         const allSettings = await db.select().from(siteSettings);
-        const admin = await isAdmin(getUserId(req));
+        const admin = await isAdmin(getUserId(req), "settings");
         // Convert array to object for easier consumption on frontend
         const settingsMap = allSettings.reduce((acc: any, curr) => {
             if (admin || !PRIVATE_KEYS.has(curr.key)) acc[curr.key] = curr.value;

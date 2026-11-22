@@ -2,7 +2,7 @@ import { Router } from "express";
 import { db } from "../db";
 import { discounts, users } from "../db/schema";
 import { eq, and, gt, isNull, or } from "drizzle-orm";
-import { getUserId, requireAdmin } from "../lib/auth";
+import { getUserId, isAdmin, requireAdmin } from "../lib/auth";
 import { validateDiscount } from "../lib/pricing";
 
 const router = Router();
@@ -14,7 +14,7 @@ router.get("/", async (req, res) => {
         if (!userId) return res.status(401).json({ error: "Unauthorized" });
 
         const [user] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
-        if (!user || user.role !== 'admin') {
+        if (!user || !(await isAdmin(user.id, "discounts"))) {
             return res.status(403).json({ error: "Forbidden: Admins only" });
         }
 
@@ -43,7 +43,7 @@ router.post("/", async (req, res) => {
     try {
         const userId = getUserId(req);
         const [user] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
-        if (!user || user.role !== 'admin') {
+        if (!user || !(await isAdmin(user.id, "discounts"))) {
             return res.status(403).json({ error: "Forbidden: Admins only" });
         }
 
@@ -72,7 +72,7 @@ router.patch("/:id/toggle", async (req, res) => {
         if (!userId) return res.status(401).json({ error: "Unauthorized" });
 
         const [user] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
-        if (!user || user.role !== 'admin') {
+        if (!user || !(await isAdmin(user.id, "discounts"))) {
             return res.status(403).json({ error: "Forbidden: Admins only" });
         }
 
@@ -96,7 +96,7 @@ router.put("/:id", async (req, res) => {
         if (!userId) return res.status(401).json({ error: "Unauthorized" });
 
         const [user] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
-        if (!user || user.role !== 'admin') {
+        if (!user || !(await isAdmin(user.id, "discounts"))) {
             return res.status(403).json({ error: "Forbidden: Admins only" });
         }
 
