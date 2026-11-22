@@ -7,9 +7,10 @@ import { notifyAdmins, notifyChef } from "./notify";
 
 /**
  * How chefs get paid. Once food is delivered and confirmed (or an event attended), MYUKCHEF raises an
- * invoice: the chef's sales, less MYUKCHEF's commission. The chef checks and submits it, then MYUKCHEF
- * pays them: automatically by Stripe when the chef has connected a Stripe account, otherwise a Super
- * Admin pays by bank transfer and records it. Either way a receipt is issued to both sides.
+ * invoice: the chef's sales, less MYUKCHEF's commission. It's accepted on the chef's behalf straight
+ * away and paid: automatically by Stripe when the chef has connected a Stripe account, otherwise a
+ * Super Admin pays by bank transfer and records it. Either way a receipt is issued to both sides.
+ * A chef who disagrees with an invoice raises it with MYUKCHEF; a Super Admin can hold any unpaid one.
  */
 
 type Invoice = typeof chefInvoices.$inferSelect;
@@ -110,12 +111,20 @@ async function createInvoice(input: {
     if (invoice && invoice.number.startsWith("INV") && invoice.status === "awaiting_chef" && !existing) {
         await withTemplate("payout.invoice_ready", { invoiceNumber: invoice.number, description: input.description, amount: net.toFixed(2), percent: input.percent, tip: tip ? tip.toFixed(2) : "" }, () => notifyChef(
             input.chefId,
-            `Invoice ${invoice.number} is ready`,
-            `${input.description}: £${net.toFixed(2)} after MYUKCHEF's ${input.percent}% commission${tip ? `, including a £${tip.toFixed(2)} tip` : ""}. Please check and submit it so we can pay you.`,
+            `Invoice ${invoice.number}: we're paying you`,
+            `${input.description}: £${net.toFixed(2)} after MYUKCHEF's ${input.percent}% commission${tip ? `, including a £${tip.toFixed(2)} tip` : ""}. We're paying it now and will send your receipt.`,
             "/chef/dashboard?tab=payouts",
         ));
+        return acceptAndPay(invoice.id);
     }
     return invoice;
+}
+
+/** Accepts a new invoice on the chef's behalf and pays it, with no step for the chef to take. */
+async function acceptAndPay(invoiceId: number, opts: { quiet?: boolean } = {}) {
+    await db.update(chefInvoices).set({ status: "submitted", submittedAt: new Date(), submittedName: "Accepted automatically", payoutError: null })
+        .where(and(eq(chefInvoices.id, invoiceId), eq(chefInvoices.status, "awaiting_chef")));
+    return payInvoiceAutomatically(invoiceId, opts);
 }
 
 /** Raises the invoice for a chef's delivered part of an order, once the customer has confirmed it. */
@@ -170,7 +179,7 @@ export async function submitInvoice(invoiceId: number, chefId: number, body: { c
 // === Paying ===
 
 /** Pays a submitted invoice through Stripe Connect. If that isn't possible, it waits for a bank transfer. */
-export async function payInvoiceAutomatically(invoiceId: number) {
+export async function payInvoiceAutomatically(invoiceId: number, { quiet = false }: { quiet?: boolean } = {}) {
     // Claim the invoice first, so two attempts at once can't both pay it.
     const [claim] = await db.update(chefInvoices).set({ status: "processing" })
         .where(and(eq(chefInvoices.id, invoiceId), eq(chefInvoices.status, "submitted")));
@@ -180,7 +189,8 @@ export async function payInvoiceAutomatically(invoiceId: number) {
 
     const waitForBank = async (reason: string) => {
         await db.update(chefInvoices).set({ status: "submitted", payoutError: reason }).where(eq(chefInvoices.id, invoice.id));
-        await withTemplate("admin.pay_by_bank", { chefName: invoice.chefDetails?.displayName ?? "a chef", invoiceNumber: invoice.number, amount: invoice.netAmount.toFixed(2), reason }, () => notifyAdmins(`Pay ${invoice.chefDetails?.displayName ?? "a chef"} by bank transfer`, `${invoice.number}, £${invoice.netAmount.toFixed(2)}: ${reason}`, "/admin/orders?tab=payouts"));
+        // A background retry stays quiet, so the team is told about each unpaid invoice once.
+        if (!quiet) await withTemplate("admin.pay_by_bank", { chefName: invoice.chefDetails?.displayName ?? "a chef", invoiceNumber: invoice.number, amount: invoice.netAmount.toFixed(2), reason }, () => notifyAdmins(`Pay ${invoice.chefDetails?.displayName ?? "a chef"} by bank transfer`, `${invoice.number}, £${invoice.netAmount.toFixed(2)}: ${reason}`, "/admin/orders?tab=payouts"));
         const [fresh] = await db.select().from(chefInvoices).where(eq(chefInvoices.id, invoice.id)).limit(1);
         return fresh;
     };
@@ -257,10 +267,12 @@ export async function holdInvoice(invoiceId: number, reason: unknown) {
 export async function releaseInvoice(invoiceId: number) {
     const [invoice] = await db.select().from(chefInvoices).where(eq(chefInvoices.id, invoiceId)).limit(1);
     if (!invoice || invoice.status !== "held") throw fail(400, "Only held invoices can be released.");
-    const next = invoice.submittedAt ? "submitted" : "awaiting_chef";
-    await db.update(chefInvoices).set({ status: next, holdReason: null }).where(eq(chefInvoices.id, invoice.id));
-    await withTemplate("payout.released", { invoiceNumber: invoice.number }, () => notifyChef(invoice.chefId, `Payout for ${invoice.number} released`, next === "submitted" ? "It's on its way to being paid." : "Please check and submit your invoice.", "/chef/dashboard?tab=payouts"));
-    return next === "submitted" ? payInvoiceAutomatically(invoice.id) : (await db.select().from(chefInvoices).where(eq(chefInvoices.id, invoice.id)).limit(1))[0];
+    await db.update(chefInvoices).set({
+        status: "submitted", holdReason: null,
+        ...(invoice.submittedAt ? {} : { submittedAt: new Date(), submittedName: "Accepted automatically" }),
+    }).where(eq(chefInvoices.id, invoice.id));
+    await withTemplate("payout.released", { invoiceNumber: invoice.number }, () => notifyChef(invoice.chefId, `Payout for ${invoice.number} released`, "It's on its way to being paid.", "/chef/dashboard?tab=payouts"));
+    return payInvoiceAutomatically(invoice.id);
 }
 
 /** Cancels unpaid invoices for an order, for example when it's refunded. */
@@ -322,7 +334,23 @@ export async function autoConfirmDeliveries() {
         limit 200`);
     const rows = (missing as unknown as [{ id: number }[]])[0] ?? [];
     for (const row of rows) await raiseOrderInvoice(row.id).catch((e) => console.error(`Invoice for order part ${row.id} failed:`, e));
+    await payOutstandingInvoices().catch((e) => console.error("Paying outstanding invoices failed:", e));
     return due.length;
+}
+
+/**
+ * Pays invoices still waiting: ones raised before payouts became automatic, and ones that couldn't go
+ * by Stripe earlier (say the chef hadn't connected yet) whose chef can now be paid that way.
+ */
+export async function payOutstandingInvoices() {
+    const waiting = await db.select({ id: chefInvoices.id }).from(chefInvoices).where(eq(chefInvoices.status, "awaiting_chef")).limit(200);
+    for (const row of waiting) await acceptAndPay(row.id).catch((e) => console.error(`Paying invoice ${row.id} failed:`, e));
+    if (!(await getStripe())) return;
+    const ready = await db.select({ id: chefInvoices.id }).from(chefInvoices)
+        .innerJoin(chefs, eq(chefs.id, chefInvoices.chefId))
+        .where(and(eq(chefInvoices.status, "submitted"), eq(chefs.stripePayoutsEnabled, true)))
+        .limit(200);
+    for (const row of ready) await payInvoiceAutomatically(row.id, { quiet: true }).catch((e) => console.error(`Paying invoice ${row.id} failed:`, e));
 }
 
 export function startPayoutJobs() {

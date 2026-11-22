@@ -179,8 +179,8 @@ export const TEMPLATES: TemplateDef[] = [
         "We now record all 14 allergens. Your dishes are off sale until you confirm each one under My dishes."),
 
     // ===== Payouts =====
-    t("payout.invoice_ready", "Payouts", "chef", "Invoice ready to submit", ["invoiceNumber", "description", "amount", "percent", "tip"], "Invoice {{invoiceNumber}} is ready",
-        "{{description}}: £{{amount}} after MYUKCHEF's {{percent}}% commission. Please check and submit it so we can pay you."),
+    t("payout.invoice_ready", "Payouts", "chef", "Invoice raised and being paid", ["invoiceNumber", "description", "amount", "percent", "tip"], "Invoice {{invoiceNumber}}: we're paying you",
+        "{{description}}: £{{amount}} after MYUKCHEF's {{percent}}% commission. We're paying it now and will send your receipt."),
     t("payout.paid", "Payouts", "chef", "Chef paid (receipt)", ["amount", "invoiceNumber", "method"], "You've been paid £{{amount}}",
         "MYUKCHEF has paid {{invoiceNumber}} {{method}}. Your receipt is ready."),
     t("payout.held", "Payouts", "chef", "Payout on hold", ["invoiceNumber", "reason"], "Payout for {{invoiceNumber}} on hold", "{{reason}}"),

@@ -285,6 +285,8 @@ export const orders = mysqlTable("orders", {
     scheduledFor: timestamp("scheduled_for"),
     // A tip for the chefs, on top of the total. It goes to them in full, with no commission.
     tipAmount: double("tip_amount").default(0).notNull(),
+    // What the total was made of when the order was placed, for the customer's receipt.
+    charges: json("charges").$type<{ subtotal: number; serviceFee: number; deliveryFee: number; discount: number; discountCode?: string | null; tip: number; wallet: number }>(),
     cancelledBy: varchar("cancelled_by", { length: 20 }), // customer | admin | system
     createdAt: timestamp("created_at").defaultNow().notNull(),
 }, (t) => ({ byCreated: index("orders_created_idx").on(t.createdAt) }));

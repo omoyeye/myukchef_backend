@@ -445,7 +445,7 @@ router.post("/", async (req, res) => {
             throw badRequest(`The minimum order for delivery is £${orderSettings.delivery.minOrder.toFixed(2)}.`);
         }
         const discount = discountCode ? await validateDiscount(String(discountCode), subtotal, userId ?? 0) : null;
-        const { total: beforeTip } = calculateTotals(subtotal, deliveryMethod, orderSettings.delivery, discount);
+        const { total: beforeTip, serviceFee, deliveryFee, discountAmount } = calculateTotals(subtotal, deliveryMethod, orderSettings.delivery, discount);
         // A tip goes to the chefs in full, on top of the total.
         const tip = Math.round(Math.min(Math.max(Number(req.body.tip) || 0, 0), 200) * 100) / 100;
         // 4. Create Order
@@ -471,6 +471,7 @@ router.post("/", async (req, res) => {
             userId: userId ? Number(userId) : null,
             total: serverCalculatedTotal,
             tipAmount: tip,
+            charges: { subtotal: Math.round(subtotal * 100) / 100, serviceFee, deliveryFee, discount: discountAmount, discountCode: discount?.code ?? null, tip, wallet: wallet.applied },
             scheduledFor,
             deliveryAddress: { ...deliveryAddress, method: deliveryMethod, discountCode: discount?.code ?? null },
             // With card payments on, nobody hears about the order until Stripe says it's paid.

@@ -71,7 +71,7 @@ const daysAgo = (n) => new Date(Date.now() - n * 86400_000).toISOString().slice(
     ok((await call("PUT", "/payouts/admin/rules", { percent: 10, autoConfirmHours: 0 }, admin)).status === 400, "zero hours refused");
     ok((await call("POST", "/settings", { key: "chef_commission", value: { percent: 1 } }, admin)).status === 400, "commission can't be changed through general settings");
 
-    // ===== Delivery → confirmation → invoice → submit → bank payout → receipt =====
+    // ===== Delivery → confirmation → invoice accepted automatically → bank payout → receipt =====
     const flow = async (qty) => {
         const o = (await place(qty)).data;
         for (const s of ["preparing", "delivery"]) await call("PATCH", `/chef-portal/orders/${o.id}/status`, { status: s }, amara);
@@ -89,19 +89,15 @@ const daysAgo = (n) => new Date(Date.now() - n * 86400_000).toISOString().slice(
     mine = (await call("GET", "/payouts/me", null, amara)).data;
     const inv = mine.invoices.find((i) => i.orderId === o1.id);
     const gross = Math.round(dish.price * 2 * 100) / 100;
-    ok(inv && inv.status === "awaiting_chef" && /^INV-\d{4}-\d{6}$/.test(inv.number), "invoice raised once the customer confirms", inv);
+    ok(inv && /^INV-\d{4}-\d{6}$/.test(inv.number), "invoice raised once the customer confirms", inv);
+    ok(inv.status === "submitted" && inv.submittedName === "Accepted automatically" && inv.submittedAt, "accepted for the chef straight away, with nothing to submit", inv);
+    ok(/bank transfer/.test(inv.payoutError ?? ""), "without Stripe it waits for a bank transfer", inv.payoutError);
     ok(inv.grossAmount === gross && inv.commissionPercent === 10 && inv.commissionAmount === Math.round(gross * 0.1 * 100) / 100 && inv.netAmount === Math.round((gross - Math.round(gross * 0.1 * 100) / 100) * 100) / 100, "10% commission taken off the chef's sales", inv);
     ok(mine.payoutAccount.stripeReady === false, "no Stripe: chef told they'll be paid by bank");
     const notes = (await call("GET", "/notifications", null, amara)).data;
-    ok(notes.some((n) => n.title === `Invoice ${inv.number} is ready` && n.link === "/chef/dashboard?tab=payouts"), "chef told the invoice is ready");
-
-    ok((await call("POST", `/payouts/me/invoices/${inv.id}/submit`, { confirm: true, name: "Leo M" }, leo)).status === 404, "another chef can't submit it");
-    ok((await call("POST", `/payouts/me/invoices/${inv.id}/submit`, { name: "Amara Okafor" }, amara)).status === 400, "submitting needs the confirmation");
-    ok((await call("POST", `/payouts/me/invoices/${inv.id}/submit`, { confirm: true, name: "" }, amara)).status === 400, "submitting needs a name");
-    ok((await call("POST", `/payouts/admin/invoices/${inv.id}/pay`, {}, admin)).status === 400, "can't pay before the chef submits");
-    const sub = await call("POST", `/payouts/me/invoices/${inv.id}/submit`, { confirm: true, name: "Amara Okafor" }, amara);
-    ok(sub.status === 200 && sub.data.status === "submitted" && /bank transfer/.test(sub.data.payoutError), "submitted; waits for a bank transfer without Stripe", sub.data);
-    ok((await call("POST", `/payouts/me/invoices/${inv.id}/submit`, { confirm: true, name: "Amara Okafor" }, amara)).status === 400, "can't submit twice");
+    ok(notes.some((n) => n.title === `Invoice ${inv.number}: we're paying you` && n.link === "/chef/dashboard?tab=payouts"), "chef told the invoice is being paid");
+    ok((await call("POST", `/payouts/me/invoices/${inv.id}/submit`, { confirm: true, name: "Amara Okafor" }, amara)).status === 400, "nothing left for the chef to submit");
+    ok((await call("POST", `/payouts/me/invoices/${inv.id}/submit`, { confirm: true, name: "Leo M" }, leo)).status === 404, "another chef can't touch it");
     const adminNotes = (await call("GET", "/notifications", null, admin)).data;
     ok(adminNotes.some((n) => /Pay .* by bank transfer/.test(n.title)), "Super Admin told to pay by bank");
     ok((await call("POST", "/payouts/me/connect", {}, amara)).status === 400, "connecting Stripe explains it isn't available yet");
@@ -114,7 +110,7 @@ const daysAgo = (n) => new Date(Date.now() - n * 86400_000).toISOString().slice(
     const chefNotes = (await call("GET", "/notifications", null, amara)).data;
     ok(chefNotes.some((n) => /You've been paid/.test(n.title) && n.link === `/chef/receipts/${inv.id}`), "chef gets the receipt notice");
     const receipt = await call("GET", `/payouts/invoices/${inv.id}`, null, amara);
-    ok(receipt.status === 200 && receipt.data.receiptNumber && receipt.data.submittedName === "Amara Okafor", "chef opens the receipt");
+    ok(receipt.status === 200 && receipt.data.receiptNumber && receipt.data.submittedName === "Accepted automatically", "chef opens the receipt");
     ok((await call("GET", `/payouts/invoices/${inv.id}`, null, admin)).status === 200, "Super Admin opens the receipt");
     ok((await call("GET", `/payouts/invoices/${inv.id}`, null, leo)).status === 404, "another chef can't open it");
     ok((await call("GET", `/payouts/invoices/${inv.id}`, null, cara)).status === 404, "customers can't open it");
@@ -126,13 +122,13 @@ const daysAgo = (n) => new Date(Date.now() - n * 86400_000).toISOString().slice(
     const problem = (await call("GET", "/payouts/admin", null, admin)).data.deliveries.find((d) => d.orderId === o2.id);
     ok(problem && problem.customerIssue === "Cold food", "admin sees the problem");
     const released = await call("POST", `/payouts/admin/deliveries/${problem.id}/release`, {}, admin);
-    ok(released.status === 200 && released.data.status === "awaiting_chef", "admin lets the invoice go ahead");
+    ok(released.status === 200 && released.data.status === "submitted", "admin lets the invoice go ahead, and it's sent for payment", released.data);
 
     // Hold and release, and cancelling an order voids its unpaid invoice.
     const held = await call("POST", `/payouts/admin/invoices/${released.data.id}/hold`, { reason: "Checking with the customer" }, admin);
     ok(held.data.status === "held", "invoice put on hold");
-    ok((await call("POST", `/payouts/me/invoices/${released.data.id}/submit`, { confirm: true, name: "Amara" }, amara)).status === 400, "can't submit while on hold");
-    ok((await call("POST", `/payouts/admin/invoices/${released.data.id}/release`, {}, admin)).data.status === "awaiting_chef", "released back to the chef");
+    ok((await call("POST", `/payouts/admin/invoices/${released.data.id}/pay`, {}, admin)).status === 400, "can't be paid while on hold");
+    ok((await call("POST", `/payouts/admin/invoices/${released.data.id}/release`, {}, admin)).data.status === "submitted", "released and back in line to be paid");
     await call("PATCH", `/orders/${o2.id}/status`, { status: "cancelled" }, admin);
     const [[voided]] = await db.query("SELECT status FROM chef_invoices WHERE id=?", [released.data.id]);
     ok(voided.status === "void", "cancelling the order cancels its unpaid invoice");
@@ -144,7 +140,13 @@ const daysAgo = (n) => new Date(Date.now() - n * 86400_000).toISOString().slice(
     execSync(`npx tsx -e "import('./src/lib/chefPayouts').then(async (m) => { console.log(await m.autoConfirmDeliveries()); process.exit(0); })"`, { cwd: backend, env: process.env, stdio: "pipe" });
     const [[auto]] = await db.query("SELECT auto_confirmed, customer_confirmed_at FROM order_chef_progress WHERE order_id=?", [o3.id]);
     ok(auto.auto_confirmed === 1 && auto.customer_confirmed_at, "unconfirmed delivery auto-confirmed after 48 hours");
-    ok((await call("GET", "/payouts/me", null, amara)).data.invoices.some((i) => i.orderId === o3.id), "auto-confirmed delivery gets its invoice");
+    const autoInv = (await call("GET", "/payouts/me", null, amara)).data.invoices.find((i) => i.orderId === o3.id);
+    ok(autoInv && autoInv.status === "submitted", "auto-confirmed delivery gets its invoice, accepted automatically", autoInv);
+    // An invoice from before payouts were automatic is accepted by the background job.
+    await db.query("UPDATE chef_invoices SET status='awaiting_chef', submitted_at=NULL, submitted_name=NULL WHERE id=?", [autoInv.id]);
+    execSync(`npx tsx -e "import('./src/lib/chefPayouts').then(async (m) => { await m.payOutstandingInvoices(); process.exit(0); })"`, { cwd: backend, env: process.env, stdio: "pipe" });
+    const [[legacy]] = await db.query("SELECT status, submitted_name FROM chef_invoices WHERE id=?", [autoInv.id]);
+    ok(legacy.status === "submitted" && legacy.submitted_name === "Accepted automatically", "older invoices waiting for the chef are accepted too", legacy);
 
     // Commission change applies to new deliveries only.
     await call("PUT", "/payouts/admin/rules", { percent: 12.5, autoConfirmHours: 24 }, admin);
