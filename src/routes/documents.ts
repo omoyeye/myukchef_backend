@@ -1,9 +1,10 @@
 import { Router } from "express";
 import { eq } from "drizzle-orm";
 import { db } from "../db";
-import { chefs } from "../db/schema";
+import { chefs, drivers } from "../db/schema";
 import { getUserId, isAdmin } from "../lib/auth";
-import { eventDocument, orderDocument, payoutDocument, planWeekDocument } from "../lib/documents/builders";
+import { contractDocument, eventContractDocument } from "../lib/documents/contract";
+import { deliveryDocument, deliveryRecordDocument, eventDocument, orderDocument, payoutDocument, planWeekDocument } from "../lib/documents/builders";
 import { sendPdf } from "../lib/documents/pdf";
 
 /**
@@ -14,6 +15,8 @@ import { sendPdf } from "../lib/documents/pdf";
  *   GET /documents/events/:id        a customer's event booking
  *   GET /documents/plan-weeks/:id    one paid (or due) meal plan delivery
  *   GET /documents/payouts/:id       a chef's payout invoice or receipt
+ *   GET /documents/deliveries/:id    a driver's statement or receipt
+ *   GET /documents/delivery-records/:orderId   admins only: what happened on a delivery
  *
  * Add ?view=1 to open it in the browser instead of downloading it.
  */
@@ -56,6 +59,46 @@ router.get("/payouts/:id", async (req, res, next) => {
         if (!userId) return res.status(401).json({ error: "Please sign in" });
         const [chef] = await db.select({ id: chefs.id }).from(chefs).where(eq(chefs.userId, userId)).limit(1);
         await sendPdf(res, await payoutDocument(id(req.params.id), { chefId: chef?.id ?? null, admin: await isAdmin(userId, "orders") }), req.query.view === "1");
+    } catch (error) { next(error); }
+});
+
+// GET /documents/deliveries/:id: a driver's statement or receipt for one job
+router.get("/deliveries/:id", async (req, res, next) => {
+    try {
+        const userId = getUserId(req);
+        if (!userId) return res.status(401).json({ error: "Please sign in" });
+        const [driver] = await db.select({ id: drivers.id }).from(drivers).where(eq(drivers.userId, userId)).limit(1);
+        await sendPdf(res, await deliveryDocument(id(req.params.id), { driverId: driver?.id ?? null, admin: await isAdmin(userId, "drivers") }), req.query.view === "1");
+    } catch (error) { next(error); }
+});
+
+// GET /documents/delivery-records/:orderId: the full record of an order's delivery, for a complaint or claim
+router.get("/delivery-records/:orderId", async (req, res, next) => {
+    try {
+        const userId = getUserId(req);
+        if (!userId) return res.status(401).json({ error: "Please sign in" });
+        if (!(await isAdmin(userId, "drivers"))) return res.status(403).json({ error: "Forbidden" });
+        await sendPdf(res, await deliveryRecordDocument(id(req.params.orderId), userId), req.query.view === "1");
+    } catch (error) { next(error); }
+});
+
+// GET /documents/contracts/:id: a chef's own contract, or any chef's for admins who look after chefs
+router.get("/contracts/:id", async (req, res, next) => {
+    try {
+        const userId = getUserId(req);
+        if (!userId) return res.status(401).json({ error: "Please sign in" });
+        const [chef] = await db.select({ id: chefs.id }).from(chefs).where(eq(chefs.userId, userId)).limit(1);
+        await sendPdf(res, await contractDocument(id(req.params.id), { chefId: chef?.id ?? null, admin: await isAdmin(userId, "chefs") }), req.query.view === "1");
+    } catch (error) { next(error); }
+});
+
+// GET /documents/event-contracts/:id: for the chef and customer it's between, and admins who look after events
+router.get("/event-contracts/:id", async (req, res, next) => {
+    try {
+        const userId = getUserId(req);
+        if (!userId) return res.status(401).json({ error: "Please sign in" });
+        const [chef] = await db.select({ id: chefs.id }).from(chefs).where(eq(chefs.userId, userId)).limit(1);
+        await sendPdf(res, await eventContractDocument(id(req.params.id), { userId, chefId: chef?.id ?? null, admin: await isAdmin(userId, "events") }), req.query.view === "1");
     } catch (error) { next(error); }
 });
 

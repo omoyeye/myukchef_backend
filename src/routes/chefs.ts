@@ -9,26 +9,37 @@ import { chefForMenu, chefTimes, sellingChefs } from "../lib/selling";
 import { filterDishes, pageOf } from "../lib/search";
 import { afterSignUp } from "../lib/accounts";
 import { db } from "../db";
-import { chefCompliance, chefCredentials, chefInvoices, chefReviews, chefs, chefProducts, eventQuotes, events, favouriteChefs, mealPlans, mealPlanWeeks, orderItems, orders, products, users } from "../db/schema";
+import { approvalBlocker, hasSigned } from "../lib/contracts";
+import { chefCompliance, chefContracts, chefCredentials, chefInvoices, chefReviews, chefs, chefProducts, eventQuotes, events, favouriteChefs, mealPlans, mealPlanWeeks, orderItems, orders, products, users } from "../db/schema";
 import { eq, and, desc, inArray, sql } from "drizzle-orm";
 import bcrypt from "bcrypt";
 import crypto from "crypto";
-import { getUserId, isAdmin, isValidEmail, MIN_PASSWORD_LENGTH, normaliseEmail, requireAdmin, signToken } from "../lib/auth";
-import { assertNoContactDetails } from "../lib/contactGuard";
+import { getUserId, isAdmin, isValidEmail, normaliseEmail, passwordProblem, requireAdmin, signToken } from "../lib/auth";
+import { assertChefText, redactChefText } from "../lib/contactGuard";
 import { rateLimit } from "../lib/rateLimit";
 import { cleanAllergens } from "../lib/allergens";
 import { notify, notifyAdmins, notifyChef } from "../lib/notify";
 import { areaFor, areaSettings } from "../lib/serviceArea";
 import { eventDishFields } from "../lib/eventMenu";
-import { blurCoordinate, geocode, milesBetween, parseCoordinates, publicArea } from "../lib/geo";
+import { blurCoordinate, geocode, chefArea, cleanPublicArea, milesBetween, parseCoordinates } from "../lib/geo";
 
 const router = Router();
 
 // The public site never receives contact details, moderation notes or an exact position.
-const publicChef = <T extends { phone: unknown; userId: unknown; rejectionReason: unknown; location: string | null; latitude: number | null; longitude: number | null }>(chef: T) => {
+const publicChef = <T extends { phone: unknown; userId: unknown; rejectionReason: unknown; location: string | null; publicArea: string | null; bio: string | null; story: string | null; latitude: number | null; longitude: number | null }>(chef: T) => {
     // Payout account details are private too.
-    const { phone: _p, userId: _u, rejectionReason: _r, latitude, longitude, stripeAccountId: _s, stripePayoutsEnabled: _e, ...rest } = chef as T & { stripeAccountId?: unknown; stripePayoutsEnabled?: unknown };
-    return { ...rest, location: publicArea(chef.location), approxLat: blurCoordinate(latitude), approxLng: blurCoordinate(longitude) };
+    const { phone: _p, userId: _u, rejectionReason: _r, latitude, longitude, stripeAccountId: _s, stripePayoutsEnabled: _e, publicArea: _a, ...rest } = chef as T & { stripeAccountId?: unknown; stripePayoutsEnabled?: unknown };
+    // "location" is the full kitchen address. The public only ever gets the town or area.
+    return { ...rest, location: chefArea(chef), bio: redactChefText(chef.bio), story: redactChefText(chef.story), approxLat: blurCoordinate(latitude), approxLng: blurCoordinate(longitude) };
+};
+
+const wholeYears = (value: unknown) => {
+    const n = Math.round(Number(value));
+    return value !== null && value !== "" && Number.isFinite(n) && n >= 0 && n <= 80 ? n : null;
+};
+const eventPrice = (value: unknown) => {
+    const n = Number(value);
+    return value !== null && value !== "" && Number.isFinite(n) && n > 0 && n <= 100_000 ? n : null;
 };
 
 /** Extra warning a dish needs, in hours. Empty means the chef's usual notice. */
@@ -65,10 +76,34 @@ async function locationFields(location: string | null | undefined, current?: { l
     return { latitude: point?.lat ?? null, longitude: point?.lng ?? null };
 }
 
+const refuse = (message: string) => Object.assign(new Error(message), { status: 400 });
+
+/** A dish price in pounds. Anything else (nothing, a minus, letters) is refused, so a basket can't be made cheaper by it. */
+const dishPrice = (value: unknown) => {
+    const price = Math.round(Number(value) * 100) / 100;
+    if (!Number.isFinite(price) || price < 0.5 || price > 5000) throw refuse("Please give a price between £0.50 and £5,000.");
+    return price;
+};
+
+/** What a chef writes about a dish, checked before it's saved. */
+function dishWords(body: { name?: unknown; description?: unknown; category?: unknown; image?: unknown }) {
+    const words = { name: body.name, description: body.description, category: body.category, image: body.image };
+    for (const value of Object.values(words)) if (typeof value !== "string" || !value.trim()) throw refuse("Please fill in the name, description, category and photo.");
+    const clean = words as Record<keyof typeof words, string>;
+    if (clean.name.length > 120) throw refuse("Please keep the dish name under 120 characters.");
+    if (clean.description.length > 2000) throw refuse("Please keep the description under 2,000 characters.");
+    return { ...clean, name: clean.name.trim(), description: clean.description.trim() };
+}
+
+const calorieCount = (value: unknown) => {
+    const n = Math.round(Number(value));
+    return value && Number.isFinite(n) && n > 0 && n < 20_000 ? n : null;
+};
+
 const dishFields = (body: any) => ({
     name: body.name,
     description: body.description,
-    price: Number(body.price),
+    price: dishPrice(body.price),
     category: body.category,
     image: body.image,
     tags: body.tags || [],
@@ -80,7 +115,7 @@ const dishFields = (body: any) => ({
     isHalal: !!body.isHalal,
     isPopular: !!body.isPopular,
     isSoldOut: !!body.isSoldOut,
-    calories: body.calories ? Number(body.calories) : null,
+    calories: calorieCount(body.calories),
 });
 const hygieneValue = (value: unknown) => {
     const n = value === "" || value === null || value === undefined ? NaN : Number(value);
@@ -99,16 +134,15 @@ async function getChefByUserId(userId: number) {
 router.post("/register", rateLimit(5, 60_000), async (req, res) => {
     try {
         const { name, password, displayName, bio, specialty, phone, location, yearsExperience } = req.body;
-        assertNoContactDetails(displayName, bio, specialty);
+        assertChefText(displayName, bio, specialty);
         const email = normaliseEmail(String(req.body.email ?? ""));
         if (!name || !email || !password || !displayName) {
             return res.status(400).json({ error: "Missing required fields" });
         }
         if (req.body.acceptTerms !== true) return res.status(400).json({ error: "Please agree to the Chef Agreement, Terms and Privacy Policy" });
         if (!isValidEmail(email)) return res.status(400).json({ error: "Invalid email format" });
-        if (String(password).length < MIN_PASSWORD_LENGTH) {
-            return res.status(400).json({ error: `Password must be at least ${MIN_PASSWORD_LENGTH} characters` });
-        }
+        const problem = passwordProblem(password);
+        if (problem) return res.status(400).json({ error: problem });
         const existing = await db.select().from(users).where(eq(users.email, email)).limit(1);
         if (existing.length > 0) return res.status(400).json({ error: "Email already in use" });
 
@@ -124,8 +158,9 @@ router.post("/register", rateLimit(5, 60_000), async (req, res) => {
             specialty: specialty || null,
             phone: phone || null,
             location: location || null,
+            publicArea: cleanPublicArea(req.body.publicArea),
             ...(await locationFields(location)),
-            yearsExperience: yearsExperience ? Number(yearsExperience) : null,
+            yearsExperience: wholeYears(yearsExperience),
             status: "pending",
             agreementAcceptedAt: new Date(),
         }).$returningId();
@@ -200,7 +235,7 @@ router.get("/", async (req, res) => {
         // ?q= searches the chef's name, cuisine, area and bio.
         const words = (typeof req.query.q === "string" ? req.query.q : "").toLowerCase().split(/\s+/).filter(Boolean).slice(0, 8);
         const all = words.length
-            ? approved.filter((c) => { const hay = [c.displayName, c.specialty, c.location, c.bio].join(" ").toLowerCase(); return words.every((w) => hay.includes(w)); })
+            ? approved.filter((c) => { const hay = [c.displayName, c.specialty, chefArea(c), c.bio].join(" ").toLowerCase(); return words.every((w) => hay.includes(w)); })
             : approved;
         const stats = await chefStats(all.map((c) => c.id));
         const creds = await publicCredentials(all.map((c) => c.id));
@@ -266,7 +301,7 @@ router.put("/me", async (req, res) => {
         if (!userId) return res.status(401).json({ error: "Unauthorized" });
         const chef = await getChefByUserId(userId);
         if (!chef) return res.status(404).json({ error: "Chef profile not found" });
-        assertNoContactDetails(req.body.displayName, req.body.bio, req.body.specialty, req.body.story);
+        assertChefText(req.body.displayName, req.body.bio, req.body.specialty, req.body.story);
 
         const { displayName, bio, specialty, avatar, coverImage, phone, location, yearsExperience, isAvailableForEvents, eventRate, serviceRadiusMiles, acceptsMealPlans } = req.body;
         const notice = req.body.noticeHours !== undefined ? Number(req.body.noticeHours) : chef.noticeHours;
@@ -298,11 +333,12 @@ router.put("/me", async (req, res) => {
             coverImage: coverImage ?? chef.coverImage,
             phone: phone ?? chef.phone,
             location: location ?? chef.location,
+            ...(req.body.publicArea !== undefined ? { publicArea: cleanPublicArea(req.body.publicArea) } : {}),
             ...(await locationFields(location, chef)),
             ...areaSettings(req.body),
-            yearsExperience: yearsExperience !== undefined ? Number(yearsExperience) : chef.yearsExperience,
+            yearsExperience: yearsExperience !== undefined ? wholeYears(yearsExperience) : chef.yearsExperience,
             isAvailableForEvents: isAvailableForEvents !== undefined ? !!isAvailableForEvents : chef.isAvailableForEvents,
-            eventRate: eventRate !== undefined ? Number(eventRate) : chef.eventRate,
+            eventRate: eventRate !== undefined ? eventPrice(eventRate) : chef.eventRate,
             acceptsMealPlans: acceptsMealPlans !== undefined ? !!acceptsMealPlans : chef.acceptsMealPlans,
         }).where(eq(chefs.id, chef.id));
         const [updated] = await db.select().from(chefs).where(eq(chefs.id, chef.id)).limit(1);
@@ -324,6 +360,12 @@ router.patch("/:id/status", async (req, res) => {
         if (!["pending", "approved", "suspended", "rejected"].includes(status)) {
             return res.status(400).json({ error: "Invalid status" });
         }
+        // Nobody is approved until they've passed every check and signed their contract.
+        const [before] = await db.select({ status: chefs.status }).from(chefs).where(eq(chefs.id, chefId)).limit(1);
+        if (!before) return res.status(404).json({ error: "Chef not found" });
+        if (status === "approved" && before.status === "approved") return res.status(400).json({ error: "They're already approved." });
+        const blocker = status === "approved" ? await approvalBlocker(chefId) : null;
+        if (blocker) return res.status(400).json({ error: blocker });
         await db.update(chefs).set({
             status,
             rejectionReason: rejectionReason || null,
@@ -355,8 +397,10 @@ router.delete("/:id", async (req, res) => {
         const plans = await db.select({ id: mealPlans.id }).from(mealPlans).where(eq(mealPlans.chefId, chefId)).limit(1);
         const quotes = await db.select({ id: eventQuotes.id }).from(eventQuotes).where(eq(eventQuotes.chefId, chefId)).limit(1);
         const invoices = await db.select({ id: chefInvoices.id }).from(chefInvoices).where(eq(chefInvoices.chefId, chefId)).limit(1);
+        if (await hasSigned(chefId)) return res.status(400).json({ error: "This chef has a signed contract on record. Suspend them instead, so it's kept." });
         if (plans.length > 0 || quotes.length > 0 || invoices.length > 0) return res.status(400).json({ error: "This chef has meal plans, event quotes or invoices on record. Suspend them instead, so the records are kept." });
         await db.update(events).set({ chefId: null }).where(eq(events.chefId, chefId));
+        await db.delete(chefContracts).where(eq(chefContracts.chefId, chefId));
         await db.delete(chefs).where(eq(chefs.id, chefId));
         await db.update(users).set({ role: "customer" }).where(eq(users.id, chef.userId));
         res.json({ message: "Chef deleted" });
@@ -416,7 +460,7 @@ router.post("/me/products", async (req, res) => {
 
         const { name, description, price, category, image, tags, allergens, allergensDeclared, isVegetarian, isVegan, isGlutenFree, isHalal, isPopular, calories } = req.body;
         if (!name || !description || !price || !image || !category) return res.status(400).json({ error: "Missing fields" });
-        assertNoContactDetails(name, description);
+        assertChefText(name, description);
         if (!allergensDeclared) return res.status(400).json({ error: "Please check the full allergen list and confirm it" });
 
         const id = slugId(chef.id, name);
@@ -424,12 +468,12 @@ router.post("/me/products", async (req, res) => {
         await db.insert(chefProducts).values({
             id,
             chefId: chef.id,
-            name, description, price: Number(price), category, image,
+            ...dishWords(req.body), price: dishPrice(price),
             tags: tags || [],
             allergens: cleanAllergens(allergens),
             allergensDeclared: !!allergensDeclared,
             isVegetarian: !!isVegetarian, isVegan: !!isVegan, isGlutenFree: !!isGlutenFree, isHalal: !!isHalal, isPopular: !!isPopular,
-            calories: calories ? Number(calories) : null,
+            calories: calorieCount(calories),
             noticeHours: dishNotice(req.body.noticeHours),
             ...eventDishFields(req.body),
             status: "pending",
@@ -455,13 +499,13 @@ router.put("/me/products/:id", async (req, res) => {
         const [existing] = await db.select().from(chefProducts).where(eq(chefProducts.id, id)).limit(1);
         if (!existing || existing.chefId !== chef.id) return res.status(404).json({ error: "Product not found" });
 
-        const { name, description, price, category, image, tags, allergens, allergensDeclared, isVegetarian, isVegan, isGlutenFree, isHalal, isPopular, calories, isSoldOut } = req.body;
-        assertNoContactDetails(name, description);
+        const { name, description, price, tags, allergens, allergensDeclared, isVegetarian, isVegan, isGlutenFree, isHalal, isPopular, calories, isSoldOut } = req.body;
+        assertChefText(name, description);
         await db.update(chefProducts).set({
-            name, description, price: Number(price), category, image,
+            ...dishWords(req.body), price: dishPrice(price),
             tags: tags || [], allergens: cleanAllergens(allergens), allergensDeclared: !!allergensDeclared,
             isVegetarian: !!isVegetarian, isVegan: !!isVegan, isGlutenFree: !!isGlutenFree, isHalal: !!isHalal, isPopular: !!isPopular,
-            calories: calories ? Number(calories) : null,
+            calories: calorieCount(calories),
             isSoldOut: !!isSoldOut,
             noticeHours: dishNotice(req.body.noticeHours),
             ...eventDishFields(req.body, existing),
@@ -474,6 +518,20 @@ router.put("/me/products/:id", async (req, res) => {
         console.error("Update chef product error:", error);
         res.status(500).json({ error: "Internal server error" });
     }
+});
+
+// PATCH /chefs/me/products/:id/sold-out { isSoldOut }: takes a dish off sale for now, or puts it back.
+// The dish itself hasn't changed, so it doesn't need checking again.
+router.patch("/me/products/:id/sold-out", async (req, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ error: "Unauthorized" });
+    const chef = await getChefByUserId(userId);
+    if (!chef) return res.status(404).json({ error: "Chef profile not found" });
+    const mine = and(eq(chefProducts.id, String(req.params.id)), eq(chefProducts.chefId, chef.id));
+    const [dish] = await db.select({ id: chefProducts.id }).from(chefProducts).where(mine).limit(1);
+    if (!dish) return res.status(404).json({ error: "Dish not found" });
+    await db.update(chefProducts).set({ isSoldOut: req.body?.isSoldOut === true }).where(mine);
+    res.json({ id: dish.id, isSoldOut: req.body?.isSoldOut === true });
 });
 
 // DELETE /chefs/me/products/:id
@@ -690,17 +748,17 @@ router.post("/admin", requireAdmin, async (req, res, next) => {
         const { name, displayName, password, bio, specialty, phone, location, yearsExperience, isAvailableForEvents, eventRate, avatar, coverImage, status, serviceRadiusMiles } = req.body;
         const email = normaliseEmail(String(req.body.email ?? ""));
         if (!displayName || !isValidEmail(email)) return res.status(400).json({ error: "A display name and valid email are required" });
-        if (password && String(password).length < MIN_PASSWORD_LENGTH) {
-            return res.status(400).json({ error: `Password must be at least ${MIN_PASSWORD_LENGTH} characters` });
-        }
+        const problem = password ? passwordProblem(password) : null;
+        if (problem) return res.status(400).json({ error: problem });
         const existing = await db.select({ id: users.id }).from(users).where(eq(users.email, email)).limit(1);
         if (existing.length > 0) return res.status(400).json({ error: "Email already in use" });
 
         const hashed = await bcrypt.hash(password || crypto.randomBytes(24).toString("hex"), 10);
         const [{ id: userId }] = await db.insert(users).values({ name: name || displayName, email, password: hashed, role: "chef" }).$returningId();
-        const finalStatus = ["pending", "approved", "suspended", "rejected"].includes(status) ? status : "approved";
+        // Chefs an admin adds go through the same checks and contract as everyone else.
+        const finalStatus = ["suspended", "rejected"].includes(status) ? status : "pending";
         const [{ id }] = await db.insert(chefs).values({
-            userId, displayName, bio: bio || null, specialty: specialty || null, phone: phone || null, location: location || null,
+            userId, displayName, bio: bio || null, specialty: specialty || null, phone: phone || null, location: location || null, publicArea: cleanPublicArea(req.body.publicArea),
             ...(await locationFields(location)),
             serviceRadiusMiles: Number(serviceRadiusMiles) || 15,
             avatar: avatar || null, coverImage: coverImage || null,
@@ -709,7 +767,6 @@ router.post("/admin", requireAdmin, async (req, res, next) => {
             eventRate: eventRate ? Number(eventRate) : null,
             hygieneRating: hygieneValue(req.body.hygieneRating),
             status: finalStatus,
-            approvedAt: finalStatus === "approved" ? new Date() : null,
         }).$returningId();
         const [created] = await db.select().from(chefs).where(eq(chefs.id, id)).limit(1);
         res.status(201).json(created);
@@ -732,6 +789,7 @@ router.put("/admin/:id", requireAdmin, async (req, res, next) => {
             coverImage: b.coverImage ?? chef.coverImage,
             phone: b.phone ?? chef.phone,
             location: b.location ?? chef.location,
+            ...(b.publicArea !== undefined ? { publicArea: cleanPublicArea(b.publicArea) } : {}),
             ...(await locationFields(b.location, chef)),
             ...areaSettings(b),
             yearsExperience: b.yearsExperience !== undefined ? Number(b.yearsExperience) || null : chef.yearsExperience,

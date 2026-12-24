@@ -10,7 +10,9 @@ import { cleanCodeRules } from "../lib/deliveryCode";
 const router = Router();
 
 // Staff-only settings are left out of what the public site receives.
-const PRIVATE_KEYS = new Set(["admin_alert_email", "sms_sender", "event_commission", "company_bank_details", "allergens_14_migrated", "selling_rules", "vat_config", "chef_commission"]);
+const PRIVATE_KEYS = new Set(["admin_alert_email", "sms_sender", "event_commission", "company_bank_details", "allergens_14_migrated", "selling_rules", "vat_config", "chef_commission",
+    // How orders are checked and staff rules work: nobody outside needs these.
+    "delivery_code_config", "driver_pay", "weekly_report_sent", "wallet_points_converted"]);
 
 // GET /api/settings
 router.get("/", async (req, res) => {
@@ -31,13 +33,15 @@ router.get("/", async (req, res) => {
 
 // POST /api/settings
 router.post("/", requireAdmin, async (req, res) => {
-    const { key } = req.body;
-    let { value } = req.body;
+    const key = String(req.body?.key ?? "");
+    let value = req.body?.value;
+    if (key && !/^[a-z0-9_]{2,60}$/.test(key)) return res.status(400).json({ error: "Unknown setting" });
     // Delivery price bands are tidied before saving, so checkout always gets sensible ones.
     if (key === "delivery_config" && value && typeof value === "object") value = { ...value, tiers: cleanTiers(value.tiers) };
     if (key === "delivery_code_config") {
         try { value = cleanCodeRules(value); } catch (e) { return res.status(400).json({ error: (e as Error).message }); }
     }
+    if (key === "collection_config") value = { enabled: value?.enabled === true };
     // Payout rules and keys have their own checked endpoints.
     if (key === "chef_commission") return res.status(400).json({ error: "Change the chef commission under Orders, Chef payouts." });
 

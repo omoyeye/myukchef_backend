@@ -1,3 +1,4 @@
+import { logDelivery } from "./deliveryRecords";
 import { and, desc, eq, inArray, isNull, lt, sql } from "drizzle-orm";
 import { withTemplate } from "./templates";
 import { db } from "../db";
@@ -324,6 +325,7 @@ export async function autoConfirmDeliveries() {
         .limit(200);
     for (const part of due) {
         await db.update(orderChefProgress).set({ customerConfirmedAt: new Date(), autoConfirmed: true }).where(eq(orderChefProgress.id, part.id));
+        await logDelivery({ orderId: part.orderId, chefId: part.chefId, type: "auto_confirmed", by: "system", detail: `The customer didn't reply within ${autoConfirmHours} hours.` });
         await raiseOrderInvoice(part.id).catch((e) => console.error(`Invoice for order part ${part.id} failed:`, e));
     }
     // Catch any confirmed deliveries whose invoice wasn't raised (for example after a restart).
@@ -335,6 +337,8 @@ export async function autoConfirmDeliveries() {
     const rows = (missing as unknown as [{ id: number }[]])[0] ?? [];
     for (const row of rows) await raiseOrderInvoice(row.id).catch((e) => console.error(`Invoice for order part ${row.id} failed:`, e));
     await payOutstandingInvoices().catch((e) => console.error("Paying outstanding invoices failed:", e));
+    // Drivers are paid for jobs the customer has now confirmed.
+    await import("./drivers").then((m) => m.payDrivers()).catch((e) => console.error("Paying drivers failed:", e));
     return due.length;
 }
 

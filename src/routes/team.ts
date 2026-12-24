@@ -5,7 +5,7 @@ import { and, asc, count, eq, isNull } from "drizzle-orm";
 import { db } from "../db";
 import { adminRoles, users } from "../db/schema";
 import { ADMIN_MENUS, MENU_KEYS } from "../lib/adminAccess";
-import { getUserId, isValidEmail, normaliseEmail, requireAdmin } from "../lib/auth";
+import { endSessions, getUserId, isValidEmail, normaliseEmail, requireAdmin } from "../lib/auth";
 import { sendStaffInviteEmail } from "../lib/mail";
 
 /**
@@ -47,6 +47,7 @@ async function invite(userId: number, invitedBy: number) {
     const password = temporaryPassword();
     const dueAt = new Date(Date.now() + INVITE_HOURS * 3600_000);
     await db.update(users).set({ password: await bcrypt.hash(password, 10), mustChangePassword: true, profileDueAt: dueAt, profileCompletedAt: null, invitedBy }).where(eq(users.id, userId));
+    await endSessions(userId);
     let emailed = false;
     try {
         emailed = await sendStaffInviteEmail(person.email, { name: person.name, roleName: person.adminRoleId === null ? "Super Admin" : person.roleName ?? "Staff", password, dueAt });

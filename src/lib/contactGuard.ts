@@ -38,6 +38,24 @@ export function assertNoContactDetails(...texts: (string | null | undefined)[]) 
     if (texts.some(hasContactDetails)) throw badRequest(CONTACT_BLOCKED_MESSAGE);
 }
 
+/**
+ * Chefs cook at home, so a kitchen's address never reaches customers: only its area and a rough distance.
+ * This spots a full postcode, or a house number followed by a street name.
+ */
+const ADDRESS_PATTERNS: RegExp[] = [
+    /\b[A-PR-UWYZ][A-Z]?\d[A-Z\d]?\s?\d[ABD-HJLNP-UW-Z]{2}\b/i,
+    /\b\d{1,4}[a-z]?,?\s+(?!(?:years?|months?|weeks?|days?|hours?|minutes?|mins?|miles?|people|guests)\b)(?:[a-z'’-]+\s+){1,3}(?:street|road|rd|lane|avenue|ave|crescent|terrace|gardens|mews)\b/i,
+];
+export const hasAddress = (text: string | null | undefined) => !!text && ADDRESS_PATTERNS.some((p) => p.test(text));
+
+/** For anything a chef writes that customers can see: no contact details, and no address. */
+export function assertChefText(...texts: (string | null | undefined)[]) {
+    assertNoContactDetails(...texts);
+    if (texts.some(hasAddress)) throw badRequest("For your safety, customers never see your address. Please remove the street or postcode. They'll see your area and how far away you are.");
+}
+/** The same rule for a chef's text that was saved before it existed. */
+export const redactChefText = (text: string | null | undefined) => (hasAddress(text) ? "[Removed: contained an address]" : redactContactDetails(text));
+
 /** For text written before this rule, or kept for records, when it's shown to the other side. */
 export function redactContactDetails(text: string | null | undefined) {
     if (!text) return text ?? null;

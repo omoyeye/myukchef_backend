@@ -47,3 +47,24 @@ export async function videoDurationSeconds(file: string): Promise<number | null>
         await handle.close();
     }
 }
+
+const LOCATION = /[+-]\d{2,}\.\d{2,}[+-]\d{3,}\.\d{2,}(?:[+-]\d+(?:\.\d+)?)?\//g;
+
+/**
+ * Blanks the GPS position phones write inside MP4 and MOV files ("+51.5155-000.0722/"). The digits are
+ * overwritten with zeros where they are, so nothing else in the video moves or changes.
+ */
+export async function removeVideoLocation(path: string) {
+    const file = await fs.open(path, "r+");
+    try {
+        const { size } = await file.stat();
+        const CHUNK = 4 * 1024 * 1024, OVERLAP = 64;
+        const buffer = Buffer.alloc(CHUNK + OVERLAP);
+        for (let start = 0; start < size; start += CHUNK) {
+            const { bytesRead } = await file.read(buffer, 0, buffer.length, start);
+            for (const m of buffer.toString("latin1", 0, bytesRead).matchAll(LOCATION)) {
+                await file.write(Buffer.from(m[0].replace(/\d/g, "0").replace(/-/g, "+"), "latin1"), 0, m[0].length, start + m.index);
+            }
+        }
+    } finally { await file.close(); }
+}

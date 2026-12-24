@@ -15,7 +15,7 @@ router.post("/", limit, async (req, res) => {
         res.json(await getRecommendations(input));
     } catch (error) {
         if (error instanceof z.ZodError) {
-            return res.status(400).json({ error: error.errors[0].message });
+            return res.status(400).json({ error: error.issues[0].message });
         }
         console.error("Recommendations error:", error);
         res.status(500).json({ error: "Could not get recommendations. Please try again." });

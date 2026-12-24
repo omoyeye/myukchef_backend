@@ -1,5 +1,5 @@
 import type { chefs } from "../db/schema";
-import { milesBetween } from "./geo";
+import { blurCoordinate, milesBetween } from "./geo";
 
 /**
  * Where a chef delivers. Each chef picks how far they normally deliver, and can also take orders from
@@ -23,7 +23,8 @@ export type AreaStatus = "inside" | "far" | "outside" | "unknown";
 export function areaFor(chef: Chef, point: Point | null): { status: AreaStatus; miles: number | null; extraHours: number } {
     // Without both locations the chef decides when they see the order, as before.
     if (!point || chef.latitude === null || chef.longitude === null) return { status: "unknown", miles: null, extraHours: 0 };
-    const miles = Math.round(milesBetween(point, { lat: chef.latitude, lng: chef.longitude }) * 10) / 10;
+    // Measured from the blurred position, so nobody can find the kitchen by comparing distances from several places.
+    const miles = Math.round(milesBetween(point, { lat: blurCoordinate(chef.latitude)!, lng: blurCoordinate(chef.longitude)! }) * 10) / 10;
     if (miles <= chef.serviceRadiusMiles) return { status: "inside", miles, extraHours: 0 };
     if (chef.acceptsFarOrders && (chef.farMaxMiles === 0 || miles <= chef.farMaxMiles)) return { status: "far", miles, extraHours: chef.farExtraHours };
     return { status: "outside", miles, extraHours: 0 };

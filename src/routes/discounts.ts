@@ -4,8 +4,27 @@ import { discounts, users } from "../db/schema";
 import { eq, and, gt, isNull, or } from "drizzle-orm";
 import { getUserId, isAdmin, requireAdmin } from "../lib/auth";
 import { validateDiscount } from "../lib/pricing";
+import { rateLimit } from "../lib/rateLimit";
 
 const router = Router();
+// Codes are short words, so guessing them quickly is stopped.
+const codeLimit = rateLimit(20, 60_000, "Too many tries. Please wait a minute and try again.");
+const refuse = (message: string) => Object.assign(new Error(message), { status: 400 });
+const isDuplicate = (error: { code?: string; cause?: { code?: string } }) => (error.cause?.code ?? error.code) === "ER_DUP_ENTRY";
+
+/** The discount an admin typed, checked: a minus or an over-100% discount would give wrong totals. */
+function discountFrom(body: Record<string, unknown>) {
+    const code = String(body?.code ?? "").trim().toUpperCase();
+    const value = Number(body?.value);
+    const minOrderAmount = Number(body?.minOrderAmount) || 0;
+    const expiryDate = body?.expiryDate ? new Date(String(body.expiryDate)) : null;
+    if (!/^[A-Z0-9_-]{3,40}$/.test(code)) throw refuse("The code needs 3 to 40 letters, numbers, dashes or underscores.");
+    if (body.type !== "percentage" && body.type !== "fixed") throw refuse("Choose a percentage or an amount off.");
+    if (!Number.isFinite(value) || value <= 0 || value > (body.type === "percentage" ? 100 : 1000)) throw refuse(body.type === "percentage" ? "The discount must be between 1% and 100%." : "The discount must be between £0.01 and £1,000.");
+    if (minOrderAmount < 0) throw refuse("The minimum order can't be less than £0.");
+    if (expiryDate && Number.isNaN(expiryDate.getTime())) throw refuse("Please check the expiry date.");
+    return { code, type: body.type, value, minOrderAmount, isFirstOrderOnly: !!body.isFirstOrderOnly, expiryDate };
+}
 
 // GET /api/discounts (Admin only)
 router.get("/", async (req, res) => {
@@ -47,21 +66,15 @@ router.post("/", async (req, res) => {
             return res.status(403).json({ error: "Forbidden: Admins only" });
         }
 
-        const { code, type, value, minOrderAmount, isFirstOrderOnly, expiryDate } = req.body;
-        const [{ id: newDiscountId }] = await db.insert(discounts).values({
-            code: code.toUpperCase(),
-            type,
-            value,
-            minOrderAmount: minOrderAmount || 0,
-            isFirstOrderOnly: !!isFirstOrderOnly,
-            expiryDate: expiryDate ? new Date(expiryDate) : null,
-        }).$returningId();
+        const [{ id: newDiscountId }] = await db.insert(discounts).values(discountFrom(req.body)).$returningId();
         const [newDiscount] = await db.select().from(discounts).where(eq(discounts.id, newDiscountId)).limit(1);
 
         res.status(201).json(newDiscount);
     } catch (error: any) {
+        if (error.status) return res.status(error.status).json({ error: error.message });
+        if (isDuplicate(error)) return res.status(400).json({ error: "There's already a discount with that code." });
         console.error("Create discount error:", error);
-        res.status(500).json({ error: error.message || "Internal server error" });
+        res.status(500).json({ error: "Internal server error" });
     }
 });
 
@@ -101,32 +114,25 @@ router.put("/:id", async (req, res) => {
         }
 
         const { id } = req.params;
-        const { code, type, value, minOrderAmount, isFirstOrderOnly, expiryDate } = req.body;
-
         await db.update(discounts)
-            .set({
-                code: code?.toUpperCase(),
-                type,
-                value,
-                minOrderAmount,
-                isFirstOrderOnly,
-                expiryDate: expiryDate ? new Date(expiryDate) : null,
-            })
+            .set(discountFrom(req.body))
             .where(eq(discounts.id, Number(id)));
         const [updated] = await db.select().from(discounts).where(eq(discounts.id, Number(id))).limit(1);
         if (!updated) return res.status(404).json({ error: "Discount not found" });
 
         res.json(updated);
     } catch (error: any) {
+        if (error.status) return res.status(error.status).json({ error: error.message });
+        if (isDuplicate(error)) return res.status(400).json({ error: "There's already a discount with that code." });
         console.error("Update discount error:", error);
-        res.status(500).json({ error: error.message || "Internal server error" });
+        res.status(500).json({ error: "Internal server error" });
     }
 });
 
 // GET /api/discounts/validate/:code?amount=
-router.get("/validate/:code", async (req, res) => {
+router.get("/validate/:code", codeLimit, async (req, res) => {
     try {
-        const discount = await validateDiscount(req.params.code, Number(req.query.amount) || 0, getUserId(req));
+        const discount = await validateDiscount(String(req.params.code), Number(req.query.amount) || 0, getUserId(req));
         res.json({ code: discount.code, type: discount.type, value: discount.value });
     } catch (error: any) {
         if (error.status) return res.status(error.status).json({ error: error.message });

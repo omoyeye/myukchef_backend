@@ -3,6 +3,7 @@ import { db } from "../db";
 import { orderItems, orders, reviews, users, products } from "../db/schema";
 import { eq, desc, gte, and } from "drizzle-orm";
 import { getUserId, isAdmin } from "../lib/auth";
+import { publicName } from "../lib/people";
 import { CONTACT_BLOCKED_MESSAGE, hasContactDetails } from "../lib/contactGuard";
 
 const router = Router();
@@ -25,7 +26,7 @@ router.get("/featured", async (req, res) => {
             .orderBy(desc(reviews.createdAt))
             .limit(10);
 
-        res.json(featuredReviews);
+        res.json(featuredReviews.map((r) => ({ ...r, userName: publicName(r.userName) })));
     } catch (error) {
         console.error("Get featured reviews error:", error);
         res.status(500).json({ error: "Internal Server Error" });
@@ -65,7 +66,7 @@ router.get("/:productId", async (req, res) => {
             .leftJoin(users, eq(reviews.userId, users.id))
             .where(and(eq(reviews.productId, productId), eq(reviews.status, 'approved')));
 
-        res.json(productReviews);
+        res.json(productReviews.map((r) => ({ ...r, userName: publicName(r.userName) })));
     } catch (error) {
         console.error(error);
         res.status(500).json({ error: "Internal Server Error" });
@@ -78,7 +79,8 @@ router.post("/", async (req, res) => {
         const userId = getUserId(req);
         if (!userId) return res.status(401).json({ error: "Unauthorized" });
 
-        const { productId, comment } = req.body;
+        const { productId } = req.body;
+        const comment = String(req.body.comment ?? "").trim().slice(0, 2000);
         if (hasContactDetails(comment)) return res.status(400).json({ error: CONTACT_BLOCKED_MESSAGE });
         const rating = Number(req.body.rating);
         if (!productId || !Number.isInteger(rating) || rating < 1 || rating > 5) {
@@ -149,6 +151,7 @@ router.patch("/:id/status", async (req, res) => {
 
         const { id } = req.params;
         const { status } = req.body;
+        if (!["pending", "approved", "rejected"].includes(status)) return res.status(400).json({ error: "Invalid status" });
 
         await db.update(reviews)
             .set({ status })

@@ -1,7 +1,9 @@
 import crypto from "crypto";
 import { Router } from "express";
 import { db } from "../db";
-import { orders, orderItems, products, chefProducts, chefs, users } from "../db/schema";
+import { orders, orderItems, products, chefProducts, chefs, users, deliveries } from "../db/schema";
+import { driverForTracking, driverForUser, updateDriverLocation } from "../lib/drivers";
+import { mustKeepRecord, recordPoint } from "../lib/deliveryRecords";
 import { and, eq, desc, inArray, notInArray } from "drizzle-orm";
 import { announceNewOrder, refreshPayment } from "../lib/orderPlaced";
 import { adminSetOrderStatus, cancelOrder, confirmDelivery, progressForOrder, progressForOrders } from "../lib/orderProgress";
@@ -33,7 +35,7 @@ async function basketChefs(itemIds: string[]) {
     return { basket: [...byChef.values()], unavailable };
 }
 import { getUserId, isAdmin, requireAdmin } from "../lib/auth";
-import { geocode, milesBetween, parseCoordinates } from "../lib/geo";
+import { blurCoordinate, geocode, milesBetween, parseCoordinates } from "../lib/geo";
 import { codeForNewOrder, waiveDeliveryCode } from "../lib/deliveryCode";
 import { linkSpendToOrder, returnEntry, returnForOrder, takeForOrder } from "../lib/wallet";
 import { badRequest, calculateTotals, getOrderSettings, validateDiscount } from "../lib/pricing";
@@ -47,7 +49,7 @@ function applyArea(basket: Awaited<ReturnType<typeof basketChefs>>["basket"], po
     const far: FarAway[] = [];
     for (const b of basket) {
         const area = areaFor(b.row, point);
-        if (area.status === "outside") throw badRequest(`${b.row.displayName} doesn't deliver to ${where || "your address"} (${area.miles} miles away). Choose collection, or a chef nearer to you.`);
+        if (area.status === "outside") throw badRequest(`${b.row.displayName} doesn't deliver to ${where || "your address"} (${area.miles} miles away). Please choose a chef nearer to you.`);
         if (area.status === "far") { far.push(farAwayEntry(b.row, area)); b.noticeHours += area.extraHours; }
     }
     return far;
@@ -78,7 +80,7 @@ router.post("/:id/confirm-delivery", async (req, res, next) => {
 // POST /orders/slots { itemIds, postcode?, lat?, lng?, method? }: the delivery times that suit every chef
 // in the basket. With a delivery address, chefs outside their usual area add their extra wait, and are
 // listed so the customer can agree to it (or see who doesn't deliver there).
-router.post("/slots", async (req, res, next) => {
+router.post("/slots", rateLimit(60, 60_000), async (req, res, next) => {
     try {
         const { basket } = await basketChefs(Array.isArray(req.body?.itemIds) ? req.body.itemIds : []);
         const delivery = req.body?.method !== "pickup";
@@ -243,7 +245,47 @@ router.get("/stats", async (req, res) => {
     }
 });
 
-// GET /orders/:id (Public tracking for now)
+/** Each kitchen's rough position (about half a mile out), so the customer sees where the food comes from without the chef's address. */
+async function kitchensFor(chefIds: number[]) {
+    if (!chefIds.length) return [];
+    const rows = await db.select({ name: chefs.displayName, lat: chefs.latitude, lng: chefs.longitude }).from(chefs).where(inArray(chefs.id, chefIds));
+    return rows.filter((k) => k.lat !== null && k.lng !== null).map((k) => ({ name: k.name, lat: blurCoordinate(k.lat), lng: blurCoordinate(k.lng) }));
+}
+
+/**
+ * The driver's position for the customer's map. Close to a kitchen it's shown as the kitchen's rough
+ * position, so watching a driver collect (or a chef set off from home) doesn't give the address away.
+ */
+async function shownCourier(chefIds: number[], at: { lat: number; lng: number }, destination: { lat: number; lng: number } | null) {
+    const rows = chefIds.length ? await db.select({ lat: chefs.latitude, lng: chefs.longitude }).from(chefs).where(inArray(chefs.id, chefIds)) : [];
+    const near = rows.find((k) => k.lat !== null && k.lng !== null && milesBetween(at, { lat: k.lat, lng: k.lng }) < 0.4);
+    if (!near || (destination && milesBetween(at, destination) < 0.1)) return at;
+    return { lat: blurCoordinate(near.lat)!, lng: blurCoordinate(near.lng)! };
+}
+
+const lookupLimit = rateLimit(10, 60_000, "Too many tries. Please wait a minute and try again.");
+
+// POST /orders/lookup { orderId, email }: opens the tracking page with the order number and the email it was placed with
+router.post("/lookup", lookupLimit, async (req, res) => {
+    const orderId = Number(String(req.body?.orderId ?? "").replace(/^#/, "").trim());
+    const email = String(req.body?.email ?? "").trim().toLowerCase();
+    const notFound = () => res.status(404).json({ error: "We couldn't find an order with that number and email. Check both and try again." });
+    if (!Number.isInteger(orderId) || orderId <= 0 || !email) return notFound();
+    const [order] = await db.select({ id: orders.id, userId: orders.userId, deliveryAddress: orders.deliveryAddress, trackingToken: orders.trackingToken }).from(orders).where(eq(orders.id, orderId)).limit(1);
+    if (!order) return notFound();
+    const onOrder = String((order.deliveryAddress as { email?: string } | null)?.email ?? "").trim().toLowerCase();
+    const [owner] = order.userId ? await db.select({ email: users.email }).from(users).where(eq(users.id, order.userId)).limit(1) : [];
+    if (email !== onOrder && email !== (owner?.email ?? "").toLowerCase()) return notFound();
+    let token = order.trackingToken;
+    if (!token) {
+        token = crypto.randomBytes(24).toString("hex");
+        await db.update(orders).set({ trackingToken: token }).where(eq(orders.id, order.id));
+    }
+    res.json({ id: order.id, token });
+});
+
+// GET /orders/:id?t= : the whole order for its customer, staff, or someone with its private link.
+// Order numbers are easy to guess, so with the number alone you only see how far along it is.
 router.get("/:id", async (req, res) => {
     try {
         const { id } = req.params;
@@ -267,11 +309,13 @@ router.get("/:id", async (req, res) => {
             }
         });
 
-        // Anyone with an order number sees its status. Addresses and live position are only
-        // for the customer, staff, or someone holding the order's private tracking link.
         const viewerId = getUserId(req);
         const hasLink = !!order.trackingToken && req.query.t === order.trackingToken;
         const canSeeDetails = hasLink || (viewerId && order.userId === viewerId) || (await isAdmin(viewerId, "orders"));
+        if (!canSeeDetails) {
+            const stages = await progressForOrder(order);
+            return res.json({ id: order.id, status: order.status, limited: true, chefProgress: stages.map((p) => ({ status: p.status, updatedAt: p.updatedAt })) });
+        }
         const { deliveryAddress, deliveryLat, deliveryLng, courierLat, courierLng, courierUpdatedAt, trackingToken: _token, stripeSessionId: _session, stripePaymentIntentId: _intent, deliveryCode, deliveryCodeWaived, ...publicOrder } = order;
         const courierIsLive = order.status === "delivery" && !!courierUpdatedAt && Date.now() - new Date(courierUpdatedAt).getTime() < 30 * 60 * 1000;
         // A rough arrival time from the driver's position: road distance is about 1.3 times the straight
@@ -280,31 +324,30 @@ router.get("/:id", async (req, res) => {
             ? Math.max(1, Math.round((milesBetween({ lat: courierLat, lng: courierLng }, { lat: deliveryLat, lng: deliveryLng }) * 1.3 / 18) * 60 + 2))
             : null;
 
-        // Anyone with the order number sees each chef's stage; the evidence is only for the customer and staff.
-        const chefProgress = (await progressForOrder(order)).map((p) => ({
+        const progress = await progressForOrder(order);
+        const chefProgress = progress.map((p) => ({
             chefName: p.chefName,
             status: p.status,
             updatedAt: p.updatedAt,
-            ...(canSeeDetails ? {
-                deliveredAt: p.deliveredAt,
-                deliveryProof: p.deliveryProof,
-                customerConfirmedAt: p.customerConfirmedAt,
-                customerIssue: p.customerIssue,
-                awaitingConfirmation: p.status === "completed" && !p.customerConfirmedAt && !p.customerIssue,
-            } : {}),
+            deliveredAt: p.deliveredAt,
+            deliveryProof: p.deliveryProof,
+            customerConfirmedAt: p.customerConfirmedAt,
+            customerIssue: p.customerIssue,
+            awaitingConfirmation: p.status === "completed" && !p.customerConfirmedAt && !p.customerIssue,
         }));
         res.json({
             ...publicOrder,
             chefProgress,
             items: items.map(withDish),
-            ...(canSeeDetails ? {
                 deliveryAddress,
                 destination: deliveryLat !== null && deliveryLng !== null ? { lat: deliveryLat, lng: deliveryLng } : null,
-                courier: courierIsLive ? { lat: courierLat, lng: courierLng, updatedAt: courierUpdatedAt } : null,
+                courier: courierIsLive && courierLat !== null && courierLng !== null ? { ...(await shownCourier(progress.map((p) => p.chefId), { lat: courierLat, lng: courierLng }, deliveryLat !== null && deliveryLng !== null ? { lat: deliveryLat, lng: deliveryLng } : null)), updatedAt: courierUpdatedAt } : null,
                 etaMinutes,
+                // Who is bringing it (first name and vehicle), and roughly where each kitchen is.
+                driver: order.status === "completed" || order.status === "cancelled" ? null : await driverForTracking(order.id),
+                kitchens: await kitchensFor(progress.map((p) => p.chefId)),
                 // The code is only for the customer (and Super Admins), and only until the food arrives.
                 deliveryCode: deliveryCode && !deliveryCodeWaived && order.status !== "completed" && order.status !== "cancelled" ? deliveryCode : null,
-            } : { deliveryAddress: null }),
         });
     } catch (error) {
         console.error("Get single order error:", error);
@@ -351,16 +394,29 @@ router.patch("/:id/status", requireAdmin, async (req, res, next) => {
     } catch (error) { next(error); }
 });
 
+/** Only the parts of an address an order needs, each kept to a sensible length. */
+function addressFrom(raw: unknown) {
+    const a = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+    const limits = { firstName: 60, lastName: 60, email: 200, phone: 30, line1: 200, line2: 200, city: 100, postcode: 12, notes: 500 };
+    const kept: Partial<Record<keyof typeof limits, string>> = {};
+    for (const [key, max] of Object.entries(limits) as [keyof typeof limits, number][]) if (typeof a[key] === "string") kept[key] = (a[key] as string).trim().slice(0, max);
+    return kept;
+}
+
 // POST /orders
-router.post("/", async (req, res) => {
+router.post("/", rateLimit(30, 60_000, "Too many orders at once. Please wait a minute and try again."), async (req, res) => {
     try {
         const userId = getUserId(req) || null;
-        const { items, deliveryAddress, discountCode } = req.body;
+        const { items, discountCode } = req.body;
+        const deliveryAddress = addressFrom(req.body.deliveryAddress);
         const deliveryMethod = req.body.deliveryMethod === 'pickup' ? 'pickup' : 'delivery';
+        if (deliveryMethod === 'pickup' && !(await getOrderSettings()).collection) throw badRequest("Collection isn't available. Please choose delivery.");
 
-        if (!items || items.length === 0) {
+        if (!Array.isArray(items) || items.length === 0) {
             return res.status(400).json({ error: "Cart is empty" });
         }
+        if (items.length > 100 || items.some((i: any) => typeof i?.menuItem?.id !== "string")) return res.status(400).json({ error: "Please check your cart and try again." });
+        if (deliveryMethod === "delivery" && (!deliveryAddress.line1 || !deliveryAddress.postcode)) return res.status(400).json({ error: "Please add the delivery address and postcode." });
 
         const orderSettings = await getOrderSettings();
         if (!orderSettings.isOpen) throw badRequest("Sorry, we're not taking orders right now. Please try again later.");
@@ -421,7 +477,7 @@ router.post("/", async (req, res) => {
 
 
             // Extras are priced from the database, never from what the browser sends.
-            const selectedModifiers = (item.selectedModifiers || []).map((mod: any) => {
+            const selectedModifiers = (Array.isArray(item.selectedModifiers) ? item.selectedModifiers : []).map((mod: any) => {
                 const known = (dbProduct.modifiers || []).find((m: any) => m.id === mod.id);
                 if (!known) throw badRequest(`Sorry, an option on ${item.menuItem.name || "an item"} is no longer available.`);
                 return known;
@@ -436,7 +492,7 @@ router.post("/", async (req, res) => {
                 quantity: item.quantity,
                 price: itemPrice,
                 selectedModifiers,
-                specialInstructions: item.specialInstructions || null,
+                specialInstructions: typeof item.specialInstructions === "string" ? item.specialInstructions.trim().slice(0, 500) || null : null,
             };
         });
 
@@ -528,12 +584,20 @@ router.patch("/:id/courier-location", async (req, res, next) => {
         const id = Number(req.params.id);
         const [order] = await db.select({ id: orders.id, status: orders.status }).from(orders).where(eq(orders.id, id)).limit(1);
         if (!order) return res.status(404).json({ error: "Order not found" });
+        // The driver carrying this order.
+        const driver = await driverForUser(userId);
+        const carrying = driver ? await db.select({ id: deliveries.id }).from(deliveries).where(and(eq(deliveries.orderId, id), eq(deliveries.driverId, driver.id), eq(deliveries.status, "picked_up"))).limit(1) : [];
+        if (driver && carrying.length) {
+            await updateDriverLocation(driver, point.lat, point.lng);
+            return res.json({ ok: true });
+        }
         if (!(await isAdmin(userId, "orders"))) {
             // A chef can share only while their own part of this order is out for delivery.
             const [chef] = await db.select({ id: chefs.id }).from(chefs).where(eq(chefs.userId, userId)).limit(1);
             const mine = chef && (await progressForOrder(order)).find((p) => p.chefId === chef.id);
             if (!mine) return res.status(403).json({ error: "Forbidden" });
             if (mine.status !== "delivery") return res.status(400).json({ error: "Your part of this order isn't out for delivery" });
+            await recordPoint(id, chef.id, null, point.lat, point.lng);
         } else if (order.status !== "delivery") return res.status(400).json({ error: "This order isn't out for delivery" });
         await db.update(orders).set({ courierLat: point.lat, courierLng: point.lng, courierUpdatedAt: new Date() }).where(eq(orders.id, id));
         res.json({ ok: true });
@@ -543,7 +607,7 @@ router.patch("/:id/courier-location", async (req, res, next) => {
 // POST /orders/:id/delivery-code/waive { reason }: a Super Admin lets the order finish without the code
 router.post("/:id/delivery-code/waive", requireAdmin, async (req, res, next) => {
     try {
-        await waiveDeliveryCode(Number(req.params.id), req.body?.reason);
+        await waiveDeliveryCode(Number(req.params.id), req.body?.reason, getUserId(req));
         res.json({ ok: true });
     } catch (error) { next(error); }
 });
@@ -555,6 +619,7 @@ router.delete("/:id", requireAdmin, async (req, res, next) => {
         const [order] = await db.select().from(orders).where(eq(orders.id, id)).limit(1);
         if (!order) return res.status(404).json({ error: "Order not found" });
         if (order.status !== "cancelled") return res.status(400).json({ error: "Cancel the order first, then you can delete it." });
+        if (await mustKeepRecord(id)) return res.status(400).json({ error: "This order's food left the kitchen, or its record is being kept for a dispute, so it can't be deleted." });
         await db.delete(orderItems).where(eq(orderItems.orderId, id));
         await db.delete(orders).where(eq(orders.id, id));
         res.json({ message: "Order deleted" });

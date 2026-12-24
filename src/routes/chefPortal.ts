@@ -2,14 +2,16 @@ import { Request, Router } from "express";
 import { withTemplate } from "../lib/templates";
 import { and, asc, desc, eq, inArray, ne, or } from "drizzle-orm";
 import { db } from "../db";
-import { chefProducts, chefs, eventQuoteMessages, eventQuotes, events, orderChefProgress, orderItems, orders, products, users } from "../db/schema";
+import { chefProducts, chefs, eventContracts, eventQuoteMessages, eventQuotes, events, orderChefProgress, orderItems, orders, products, users } from "../db/schema";
 import { codeStatusForChef } from "../lib/deliveryCode";
 import { getUserId, requireAuth } from "../lib/auth";
-import { assertNoContactDetails, redactContactDetails } from "../lib/contactGuard";
+import { assertChefText, redactContactDetails } from "../lib/contactGuard";
 import { getCommissionPercent, refreshQuoteStage, roundMoney } from "../lib/eventQuotes";
 import { milesBetween, publicArea } from "../lib/geo";
 import { notify } from "../lib/mealPlans";
 import { moveChefStage, progressForOrders } from "../lib/orderProgress";
+import { logDelivery } from "../lib/deliveryRecords";
+import { chefTakesOver, jobsForChef } from "../lib/drivers";
 import { badRequest } from "../lib/pricing";
 import { peopleLabel } from "../lib/people";
 
@@ -66,6 +68,8 @@ router.get("/orders", async (req, res) => {
         otherChefs: number; items: Line[];
         payoutAmount: number | null; payoutStatus: string | null; deliveryProof: string | null;
         customerConfirmedAt: Date | null; customerIssue: string | null;
+        /** The driver job for this chef's part, if they asked for one. */
+        delivery?: unknown;
     };
     const byOrder = new Map<number, ChefOrder>();
     for (const { order, item, chefDishName, menuDishName, chefDishAllergens, menuDishAllergens } of rows) {
@@ -131,6 +135,8 @@ router.get("/orders", async (req, res) => {
         }
         o.otherChefs = all.filter((p) => p.chefId !== chef.id).length;
     }
+    const jobs = await jobsForChef(ids, chef.id);
+    for (const o of list) o.delivery = jobs.get(o.id) ?? null;
     res.json(list);
 });
 
@@ -138,7 +144,19 @@ router.get("/orders", async (req, res) => {
 // The customer is told by in-app notice, push and email straight away.
 router.patch("/orders/:id/status", async (req, res) => {
     const chef = await currentChef(req);
-    const result = await moveChefStage(Number(req.params.id), chef.id, req.body?.status, req.body?.proof, req.body?.code);
+    // Sending it out themselves withdraws an open driver request; a driver's job stays theirs.
+    if (req.body?.status === "delivery") await chefTakesOver(Number(req.params.id), chef.id);
+    const result = await moveChefStage(Number(req.params.id), chef.id, req.body?.status, req.body?.proof, req.body?.code, { by: "chef", userId: chef.userId });
+    if (result.status === "delivery" || result.status === "completed") {
+        const [order] = await db.select({ address: orders.deliveryAddress, lat: orders.courierLat, lng: orders.courierLng }).from(orders).where(eq(orders.id, Number(req.params.id))).limit(1);
+        const pickup = (order?.address as { method?: string } | null)?.method === "pickup";
+        await logDelivery({
+            orderId: Number(req.params.id), chefId: chef.id, by: "chef", userId: chef.userId,
+            type: result.status === "completed" ? "delivered" : pickup ? "ready" : "sent_out",
+            detail: pickup && result.status === "completed" ? "The customer collected it." : null,
+            at: order,
+        });
+    }
     res.json({ status: result.status, orderStatus: result.orderStatus });
 });
 
@@ -153,12 +171,15 @@ router.get("/quotes", async (req, res) => {
         .orderBy(desc(events.eventDate));
     const ids = rows.map((r) => r.quote.id);
     const messages = ids.length ? await db.select().from(eventQuoteMessages).where(inArray(eventQuoteMessages.quoteId, ids)).orderBy(asc(eventQuoteMessages.createdAt)) : [];
+    const contractRows = ids.length ? await db.select({ quoteId: eventContracts.quoteId, status: eventContracts.status }).from(eventContracts).where(inArray(eventContracts.quoteId, ids)).orderBy(asc(eventContracts.id)) : [];
+    const contractStatus = new Map(contractRows.map((c) => [c.quoteId, c.status]));
     res.json({
         commissionPercent: await getCommissionPercent(),
         quotes: rows.map(({ quote, event, customerName }) => {
             const paid = event.paymentStatus === "paid";
             return {
                 ...quote,
+                contractStatus: contractStatus.get(quote.id) ?? null,
                 preferences: redactContactDetails(quote.preferences),
                 customerFirstName: customerName.split(" ")[0],
                 messages: messages.filter((m) => m.quoteId === quote.id),
@@ -198,7 +219,7 @@ router.post("/quotes/:id/submit", async (req, res) => {
     const willAttend = req.body.willAttend;
     if (!ATTENDANCE.includes(willAttend)) throw badRequest("Please say whether you can attend the event");
     const note = String(req.body.note ?? "").trim().slice(0, 1000) || null;
-    assertNoContactDetails(note);
+    assertChefText(note);
     const total = roundMoney(items.reduce((sum, i) => sum + (i.unitPrice ?? 0) * i.quantity, 0) + serviceFee);
     if (total <= 0) throw badRequest("Please enter your price");
 
@@ -215,7 +236,7 @@ router.post("/quotes/:id/decline", async (req, res) => {
     if (!event || !["quoting", "pending", "quotes_ready"].includes(event.status)) throw badRequest("This booking is no longer open for quotes");
     if (!["requested", "submitted"].includes(quote.status)) throw badRequest("This quote can no longer be changed");
     const note = String(req.body.note ?? "").trim().slice(0, 500) || null;
-    assertNoContactDetails(note);
+    assertChefText(note);
     await db.update(eventQuotes).set({ status: "declined", note, total: null }).where(eq(eventQuotes.id, quote.id));
     await withTemplate("event.chef_declined", { eventName: event.eventName, note: note ?? "" }, () => notify(event.userId, `A chef can't quote for ${event.eventName}`, note || "They aren't able to take this one. Your other quotes aren't affected.", `/my-bookings/${event.id}`, "event"));
     await refreshQuoteStage(event.id);

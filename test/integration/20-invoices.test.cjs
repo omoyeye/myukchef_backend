@@ -137,14 +137,14 @@ const daysAgo = (n) => new Date(Date.now() - n * 86400_000).toISOString().slice(
     const o3 = await flow(1);
     await db.query("UPDATE order_chef_progress SET delivered_at = NOW() - INTERVAL 3 DAY WHERE order_id=?", [o3.id]);
     const { execSync } = require("child_process");
-    execSync(`npx tsx -e "import('./src/lib/chefPayouts').then(async (m) => { console.log(await m.autoConfirmDeliveries()); process.exit(0); })"`, { cwd: backend, env: process.env, stdio: "pipe" });
+    execSync(`npx tsx -e "import('./src/lib/chefPayouts').then(async (m) => { console.log(await m.autoConfirmDeliveries()); setTimeout(() => process.exit(0), 500); })"`, { cwd: backend, env: process.env, stdio: "pipe" });
     const [[auto]] = await db.query("SELECT auto_confirmed, customer_confirmed_at FROM order_chef_progress WHERE order_id=?", [o3.id]);
     ok(auto.auto_confirmed === 1 && auto.customer_confirmed_at, "unconfirmed delivery auto-confirmed after 48 hours");
     const autoInv = (await call("GET", "/payouts/me", null, amara)).data.invoices.find((i) => i.orderId === o3.id);
     ok(autoInv && autoInv.status === "submitted", "auto-confirmed delivery gets its invoice, accepted automatically", autoInv);
     // An invoice from before payouts were automatic is accepted by the background job.
     await db.query("UPDATE chef_invoices SET status='awaiting_chef', submitted_at=NULL, submitted_name=NULL WHERE id=?", [autoInv.id]);
-    execSync(`npx tsx -e "import('./src/lib/chefPayouts').then(async (m) => { await m.payOutstandingInvoices(); process.exit(0); })"`, { cwd: backend, env: process.env, stdio: "pipe" });
+    execSync(`npx tsx -e "import('./src/lib/chefPayouts').then(async (m) => { await m.payOutstandingInvoices(); setTimeout(() => process.exit(0), 500); })"`, { cwd: backend, env: process.env, stdio: "pipe" });
     const [[legacy]] = await db.query("SELECT status, submitted_name FROM chef_invoices WHERE id=?", [autoInv.id]);
     ok(legacy.status === "submitted" && legacy.submitted_name === "Accepted automatically", "older invoices waiting for the chef are accepted too", legacy);
 

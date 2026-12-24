@@ -16,7 +16,7 @@ import {
     MAX_WEEKS, MIN_WEEKS, monthsFor, planLength, planWeeks, PRESET_WEEKS,
     isValidDate, lockTime, MEAL_OPTIONS, menuFromSelection, notify, notifyChef, priceWeek, resumePlan, SERVING_OPTIONS, strings, today, weekFromRotation,
 } from "../lib/mealPlans";
-import { assertNoContactDetails, redactContactDetails } from "../lib/contactGuard";
+import { assertChefText, assertNoContactDetails, redactContactDetails } from "../lib/contactGuard";
 import { badRequest } from "../lib/pricing";
 import { rateLimit } from "../lib/rateLimit";
 import { reviewSource } from "./chefReviews";
@@ -484,7 +484,7 @@ router.patch("/:id/respond", requireAuth, async (req, res) => {
     if (role === "customer") throw forbidden("Only the chef can reply to this request");
     if (plan.status !== "requested") throw badRequest("This request has already been answered");
     const note = String(req.body.note ?? "").trim().slice(0, 500) || null;
-    if (role === "chef") assertNoContactDetails(note);
+    if (role === "chef") assertChefText(note);
     if (req.body.action === "accept") {
         if (plan.startDate < today()) throw badRequest("The start date has already passed");
         await db.update(mealPlans).set({ status: "active", chefNote: note }).where(eq(mealPlans.id, plan.id));
@@ -687,7 +687,8 @@ router.post("/:id/messages", requireAuth, rateLimit(30, 60_000), async (req, res
     const { plan, role } = await loadPlan(req);
     const body = String(req.body.body ?? "").trim().slice(0, 1000);
     if (!body) throw badRequest("Please write a message");
-    if (role !== "admin") assertNoContactDetails(body);
+    if (role === "chef") assertChefText(body);
+    else if (role !== "admin") assertNoContactDetails(body);
     const senderId = getUserId(req);
     const [{ id }] = await db.insert(mealPlanMessages).values({ planId: plan.id, senderId, senderRole: role, body }).$returningId();
     const preview = body.length > 120 ? `${body.slice(0, 117)}...` : body;

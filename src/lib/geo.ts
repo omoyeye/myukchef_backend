@@ -17,6 +17,37 @@ export function milesBetween(a: { lat: number; lng: number }, b: { lat: number; 
 /** About 1km of blur, so a chef's home address can't be worked out from public data. */
 export const blurCoordinate = (n: number | null) => (n === null ? null : Math.round(n * 100) / 100);
 
+/** Words that mean part of a chef's address is a street or a building, not a town or area. */
+const STREET = /\b(street|st|road|rd|lane|ln|avenue|ave|close|drive|crescent|terrace|way|court|gardens|grove|place|mews|row|walk|hill|house|flat|apartment|apt|unit|floor|cottage|farm|building|block|suite|studio|kitchen)\.?$|^(flat|apartment|apt|unit|suite|floor|block|studio)\b/i;
+const COUNTRY = /^(uk|u\.k\.|united kingdom|great britain|england|scotland|wales|northern ireland)$/i;
+const POSTCODE = /\b[A-Z]{1,2}\d[A-Z\d]?(\s*\d[A-Z]{2})?\b/gi;
+
+/**
+ * What customers see for where a chef is: the area the chef chose, or the town from their address.
+ * "12 Fieldgate Street, London E1 1JU" becomes "London". When it isn't clear which part is the town,
+ * it shows less rather than more, down to just the first half of the postcode ("E1").
+ */
+export function chefArea(chef: { publicArea?: string | null; location: string | null }): string | null {
+    if (chef.publicArea?.trim()) return chef.publicArea.trim();
+    const parts = (chef.location ?? "").split(/[,\n]/).map((p) => p.trim()).filter((p) => p && !COUNTRY.test(p));
+    const safe = parts.map((p) => p.replace(POSTCODE, "").trim()).filter((p) => p && !/\d/.test(p) && !STREET.test(p) && !COUNTRY.test(p));
+    // Something was a house or street, so only the last part is certain to be the town.
+    const hasStreet = parts.length > 2 || parts.some((p) => /\d/.test(p.replace(POSTCODE, "")) || STREET.test(p));
+    if (safe.length) return (hasStreet ? safe.slice(-1) : safe).join(", ");
+    return chef.location?.match(/\b([A-Z]{1,2}\d[A-Z\d]?)\s*\d[A-Z]{2}\b/i)?.[1]?.toUpperCase() ?? null;
+}
+
+/** Checks the area a chef types for customers to see. Empty means "work it out from my address". */
+export function cleanPublicArea(value: unknown): string | null {
+    const area = typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
+    if (!area) return null;
+    const street = area.split(",").some((p) => /\b(street|road|rd|lane|avenue|close|drive|crescent|terrace|flat|apartment|cottage)\.?$|^(flat|apartment|unit)\b/i.test(p.trim()) && !p.includes("-"));
+    if (area.length > 60 || !/^[\p{L}\s,.'’()&-]+$/u.test(area) || street) {
+        throw Object.assign(new Error("Customers see this, so only give a town or area, such as Salford or Peckham, London. Leave out house numbers, streets and postcodes."), { status: 400 });
+    }
+    return area;
+}
+
 /** A full postcode can point to a handful of homes, so the public only sees the area ("E1"). */
 export const publicArea = (location: string | null) =>
     location?.replace(/\b([A-Z]{1,2}\d[A-Z\d]?)\s*\d[A-Z]{2}\b/gi, (_m, outward: string) => outward.toUpperCase()) ?? null;

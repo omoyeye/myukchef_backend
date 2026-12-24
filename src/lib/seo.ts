@@ -1,3 +1,4 @@
+import { redactChefText } from "./contactGuard";
 import { and, eq } from "drizzle-orm";
 import { db } from "../db";
 import { chefProducts, chefs, products } from "../db/schema";
@@ -43,7 +44,7 @@ async function pageMeta(path: string): Promise<{ title: string; description: str
     if (chefMatch) {
         const [chef] = await db.select().from(chefs).where(and(eq(chefs.id, Number(chefMatch[1])), eq(chefs.status, "approved"))).limit(1);
         if (!chef) return null;
-        const description = (chef.bio || `Plan your meals with ${chef.displayName}, order their dishes or book them for your event on ${BRAND}.`).slice(0, 160);
+        const description = (redactChefText(chef.bio) || `Plan your meals with ${chef.displayName}, order their dishes or book them for your event on ${BRAND}.`).slice(0, 160);
         return { title: `${chef.displayName}, ${chef.specialty || "Local Chef"} | ${BRAND}`, description, image: chef.coverImage || chef.avatar || undefined };
     }
     return null;

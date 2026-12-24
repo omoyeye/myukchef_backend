@@ -10,6 +10,22 @@ import { badRequest } from "../lib/pricing";
 
 const router = Router();
 
+/** What every dish on the shop menu needs, checked before it's saved. */
+function productWords(body: Record<string, unknown>) {
+    const word = (value: unknown, max: number, what: string) => {
+        const text = typeof value === "string" ? value.trim() : "";
+        if (!text) throw badRequest(`Please add ${what}.`);
+        if (text.length > max) throw badRequest(`Please keep ${what} under ${max.toLocaleString("en-GB")} characters.`);
+        return text;
+    };
+    const price = Math.round(Number(body?.price) * 100) / 100;
+    if (!Number.isFinite(price) || price < 0 || price > 5000) throw badRequest("Please give a price between £0 and £5,000.");
+    return {
+        name: word(body?.name, 120, "a name"), description: word(body?.description, 2000, "a description"),
+        category: word(body?.category, 60, "a category"), image: word(body?.image, 500, "a photo"), price,
+    };
+}
+
 const chefBrief = { id: chefs.id, displayName: chefs.displayName, avatar: chefs.avatar };
 
 /** An empty choice clears the chef. Anything else must be a real chef. */
@@ -91,9 +107,9 @@ router.post("/", async (req, res) => {
             return res.status(403).json({ error: "Forbidden: Admins only" });
         }
 
+        const { name, description, price, category, image } = productWords(req.body);
         const {
-            id, name, description, price, category, image,
-            modifiers, allergens, tags, calories,
+            id, modifiers, allergens, tags, calories,
             isVegetarian, isVegan, isGlutenFree, isHalal, isPopular
         } = req.body;
 
@@ -141,9 +157,9 @@ router.put("/:id", async (req, res) => {
         }
 
         const { id } = req.params;
+        const { name, description, price, category, image } = productWords(req.body);
         const {
-            name, description, price, category, image, isSoldOut,
-            modifiers, allergens, tags, calories,
+            isSoldOut, modifiers, allergens, tags, calories,
             isVegetarian, isVegan, isGlutenFree, isHalal, isPopular
         } = req.body;
 

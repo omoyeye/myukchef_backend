@@ -4,7 +4,7 @@ import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "../db";
 import { chefProducts, chefs, products } from "../db/schema";
-import { milesBetween, publicArea } from "./geo";
+import { blurCoordinate, chefArea, milesBetween } from "./geo";
 import { getClaudeKey } from "./integrations";
 
 export const EVENT_OCCASIONS = ["celebration", "corporate", "wedding", "private_dinner"] as const;
@@ -81,7 +81,7 @@ function eligibleCandidates(catalogue: Catalogue, input: RecommendationRequest) 
         const origin = { lat: input.latitude, lng: input.longitude };
         for (const c of catalogue.chefs) {
             if (c.latitude === null || c.longitude === null) continue;
-            const miles = milesBetween(origin, { lat: c.latitude, lng: c.longitude });
+            const miles = milesBetween(origin, { lat: blurCoordinate(c.latitude)!, lng: blurCoordinate(c.longitude)! });
             distanceMiles.set(c.id, Math.round(miles * 10) / 10);
             if (miles > c.serviceRadiusMiles) outOfArea.add(c.id);
         }
@@ -181,7 +181,7 @@ function buildUserMessage(input: RecommendationRequest, candidates: ReturnType<t
             name: c.displayName,
             specialty: c.specialty,
             bio: c.bio,
-            location: publicArea(c.location),
+            location: chefArea(c),
             yearsExperience: c.yearsExperience,
             availableForEvents: c.isAvailableForEvents,
             eventRateGBP: c.eventRate,
@@ -310,7 +310,7 @@ export async function getRecommendations(input: RecommendationRequest) {
                 displayName: chef.displayName,
                 specialty: chef.specialty,
                 avatar: chef.avatar,
-                location: publicArea(chef.location),
+                location: chefArea(chef),
                 eventRate: chef.eventRate,
                 isAvailableForEvents: chef.isAvailableForEvents,
                 distanceMiles: candidates.distanceMiles.get(chef.id) ?? null,

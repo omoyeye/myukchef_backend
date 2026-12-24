@@ -1,6 +1,6 @@
 import crypto from "crypto";
 import { NextFunction, Request, Response } from "express";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { db } from "../db";
 import { users } from "../db/schema";
 import { accessOf, allows, areaFor } from "./adminAccess";
@@ -29,24 +29,29 @@ const SECRET = resolveSecret();
 
 const sign = (payload: string) => crypto.createHmac("sha256", SECRET).update(payload).digest("base64url");
 
-export function signToken(userId: number) {
+/**
+ * A sign-in token. It carries the account's session version, which goes up when the password changes
+ * or the account closes, so every older sign-in stops working at once.
+ */
+export function signToken(userId: number, sessionVersion = 0) {
     const exp = Math.floor(Date.now() / 1000) + TOKEN_LIFETIME_SECONDS;
-    const payload = Buffer.from(JSON.stringify({ sub: userId, exp })).toString("base64url");
+    const payload = Buffer.from(JSON.stringify({ sub: userId, exp, v: sessionVersion })).toString("base64url");
     return `${payload}.${sign(payload)}`;
 }
 
-function verifyToken(token: string): number | null {
+function verifyToken(token: string): { userId: number; version: number } | null {
     const [payload, signature] = token.split(".");
     if (!payload || !signature) return null;
     const expected = Buffer.from(sign(payload));
     const given = Buffer.from(signature);
     if (expected.length !== given.length || !crypto.timingSafeEqual(expected, given)) return null;
     try {
-        const { sub, exp, purpose } = JSON.parse(Buffer.from(payload, "base64url").toString());
+        const { sub, exp, purpose, v } = JSON.parse(Buffer.from(payload, "base64url").toString());
         // Links sent by email (purpose tokens) must never work as a sign-in.
         if (purpose !== undefined) return null;
         if (typeof sub !== "number" || typeof exp !== "number" || exp < Date.now() / 1000) return null;
-        return sub;
+        // Tokens from before session versions count as version 0.
+        return { userId: sub, version: typeof v === "number" ? v : 0 };
     } catch {
         return null;
     }
@@ -74,13 +79,35 @@ export function verifyPurposeToken(token: string, purpose: string): number | nul
     }
 }
 
-/** Runs on every request. Identity only ever comes from a verified signed token. */
-export function authenticate(req: Request, _res: Response, next: NextFunction) {
-    const header = req.headers.authorization;
-    if (header?.startsWith("Bearer ")) {
-        req.userId = verifyToken(header.slice(7)) ?? undefined;
-    }
-    next();
+// Remembered briefly, so a busy page doesn't ask the database about the same person each time.
+const VERSION_MEMORY_MS = 30_000;
+const versions = new Map<number, { version: number | null; at: number }>();
+
+async function sessionVersionOf(userId: number) {
+    const known = versions.get(userId);
+    if (known && Date.now() - known.at < VERSION_MEMORY_MS) return known.version;
+    const [row] = await db.select({ version: users.sessionVersion }).from(users).where(eq(users.id, userId)).limit(1);
+    const version = row?.version ?? null;
+    if (versions.size > 5_000) versions.clear();
+    versions.set(userId, { version, at: Date.now() });
+    return version;
+}
+
+/** Signs the person out everywhere, on every device. Returns the version for a new sign-in. */
+export async function endSessions(userId: number) {
+    await db.update(users).set({ sessionVersion: sql`${users.sessionVersion} + 1` }).where(eq(users.id, userId));
+    versions.delete(userId);
+    return (await sessionVersionOf(userId)) ?? 0;
+}
+
+/** Runs on every request. Identity only ever comes from a verified signed token that hasn't been ended. */
+export async function authenticate(req: Request, _res: Response, next: NextFunction) {
+    try {
+        const header = req.headers.authorization;
+        const token = header?.startsWith("Bearer ") ? verifyToken(header.slice(7)) : null;
+        if (token && (await sessionVersionOf(token.userId)) === token.version) req.userId = token.userId;
+        next();
+    } catch (error) { next(error); }
 }
 
 export const getUserId = (req: Request) => req.userId ?? 0;
@@ -117,5 +144,11 @@ export async function requireAdmin(req: Request, res: Response, next: NextFuncti
 }
 
 export const normaliseEmail = (email: string) => email.trim().toLowerCase();
-export const isValidEmail = (email: string) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+export const isValidEmail = (email: string) => email.length <= 200 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
 export const MIN_PASSWORD_LENGTH = 8;
+/** What's wrong with a new password, or null. bcrypt only reads the first 72 bytes, so longer ones are refused. */
+export function passwordProblem(password: unknown): string | null {
+    if (typeof password !== "string" || password.length < MIN_PASSWORD_LENGTH) return `Password must be at least ${MIN_PASSWORD_LENGTH} characters`;
+    if (Buffer.byteLength(password) > 72) return "Please choose a password of 72 characters or fewer";
+    return null;
+}

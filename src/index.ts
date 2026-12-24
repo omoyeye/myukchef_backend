@@ -25,6 +25,9 @@ import { eventsRouter } from "./routes/events";
 import { integrationsRouter } from "./routes/integrations";
 import { payoutsRouter } from "./routes/payouts";
 import documentsRouter from "./routes/documents";
+import contractsRouter from "./routes/contracts";
+import eventContractsRouter from "./routes/eventContracts";
+import aiRouter from "./routes/ai";
 import { healthRouter, reportServerError } from "./routes/health";
 import { reportsRouter } from "./routes/reports";
 import templatesRouter from "./routes/templates";
@@ -40,6 +43,7 @@ import { startCredentialJobs } from "./lib/credentials";
 import { startWeeklyReports } from "./lib/weeklyReports";
 import { startWalletJobs } from "./lib/wallet";
 import { stripeWebhook } from "./routes/payments";
+import { driversRouter } from "./routes/drivers";
 import { releaseStaleUnpaidOrders } from "./lib/orderPlaced";
 import { locationRouter } from "./routes/location";
 import { mealPlansRouter } from "./routes/mealPlans";
@@ -117,6 +121,9 @@ app.use("/api/location", locationRouter);
 app.use("/api/admin/integrations", integrationsRouter);
 app.use("/api/payouts", payoutsRouter);
 app.use("/api/documents", documentsRouter);
+app.use("/api/contracts", contractsRouter);
+app.use("/api/event-contracts", eventContractsRouter);
+app.use("/api/ai", aiRouter);
 app.use("/api/health", healthRouter);
 app.use("/api/reports", reportsRouter);
 app.use("/api/admin/templates", templatesRouter);
@@ -126,6 +133,7 @@ app.use("/api/posts", postsRouter);
 app.use("/api/banners", bannersRouter);
 app.use("/api/seo", seoRouter);
 app.use("/api/wallet", walletRouter);
+app.use("/api/drivers", driversRouter);
 app.use("/api", (_req, res) => res.status(404).json({ error: "Not found" }));
 
 app.get("/uploads/sm/:file", serveThumbnail);
@@ -163,9 +171,11 @@ app.get(/.*/, async (req, res, next) => {
     } catch (error) { next(error); }
 });
 
-app.use((error: Error & { status?: number; code?: string; details?: Record<string, unknown> }, _req: Request, res: Response, _next: NextFunction) => {
+app.use((error: Error & { status?: number; code?: string; expose?: boolean; details?: Record<string, unknown> }, _req: Request, res: Response, _next: NextFunction) => {
     if (error.code === "ENOENT") return res.status(404).send("The frontend hasn't been built yet. Run npm run build.");
     if (error.status && error.status < 500) return res.status(error.status).json({ error: error.message, ...(error.details ?? {}) });
+    // Problems with an outside service that we've worded for people to read.
+    if (error.expose && error.status) return res.status(error.status).json({ error: error.message });
     if (error.name === "MulterError") return res.status(400).json({ error: error.message });
     console.error("Unhandled error:", error);
     reportServerError(error, `${_req.method} ${_req.path}`);

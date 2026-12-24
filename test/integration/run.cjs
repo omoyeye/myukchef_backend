@@ -30,6 +30,8 @@ const env = {
     STRIPE_SECRET_KEY: "",
     YOUTUBE_STUB: "1",
     GEOCODE_STUB: "1",
+    ANTHROPIC_BASE_URL: `http://127.0.0.1:${PORT + 1000}`, // 99j runs a stand-in for Claude here; nothing leaves this computer
+    TEST_CLAUDE_PORT: String(PORT + 1000),
     UPLOAD_DIR: path.join(work, "uploads"),
     PRIVATE_UPLOAD_DIR: path.join(work, "private"),
     LOG_DIR: path.join(work, "logs"),
@@ -47,6 +49,12 @@ const env = {
     const run = (cmd) => execSync(cmd, { cwd: root, env, stdio: "pipe" });
     run("npx drizzle-kit push --force");
     run("npx tsx src/seed.ts --demo");
+    // Collecting is off by default. Most files cover it switched on; 99j checks the default.
+    await (async () => {
+        const c = await mysql.createConnection({ host: parsed.hostname, port: Number(parsed.port || 3306), user: decodeURIComponent(parsed.username), password: decodeURIComponent(parsed.password), database: dbName });
+        await c.query("INSERT INTO site_settings (`key`, `value`) VALUES ('collection_config', '{\"enabled\":true}')");
+        await c.end();
+    })();
 
     const server = spawn(process.execPath, [path.join(root, "node_modules/tsx/dist/cli.mjs"), "src/index.ts"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
     // The server's own output, shown when a test file fails.
@@ -66,8 +74,8 @@ const env = {
         await new Promise((r) => setTimeout(r, 1000));
     }
 
-    // TEST_ONLY=97 runs just the files whose names contain it.
-    const files = fs.readdirSync(__dirname).filter((f) => f.endsWith(".test.cjs") && (!process.env.TEST_ONLY || f.includes(process.env.TEST_ONLY))).sort();
+    // TEST_ONLY=30-,97 runs just the files whose names contain one of these (30 sets the demo chefs' passwords).
+    const files = fs.readdirSync(__dirname).filter((f) => f.endsWith(".test.cjs") && (!process.env.TEST_ONLY || process.env.TEST_ONLY.split(",").some((part) => f.includes(part)))).sort();
     let failed = 0;
     for (const file of files) {
         process.stdout.write(`\n▶ ${file}\n`);

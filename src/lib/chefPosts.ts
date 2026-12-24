@@ -1,7 +1,7 @@
 import { and, count, desc, eq, gte, inArray, lt, ne } from "drizzle-orm";
 import { db } from "../db";
 import { chefFollows, chefPosts, chefs, postComments, users } from "../db/schema";
-import { assertNoContactDetails, redactContactDetails } from "./contactGuard";
+import { assertChefText, redactContactDetails } from "./contactGuard";
 import { notify, notifyAdmins, notifyChef } from "./notify";
 import { withTemplate } from "./templates";
 import { lookUpVideo, MAX_POST_SECONDS, youtubeIdFrom } from "./youtube";
@@ -82,14 +82,14 @@ export async function createPost(userId: number, body: Record<string, unknown>) 
     if (!youtubeId) throw fail(400, "Paste a YouTube link, like https://youtube.com/shorts/... or https://youtu.be/...");
     const caption = text(body.caption, 500) || null;
     let title = text(body.title, 150);
-    assertNoContactDetails(title, caption ?? "");
+    assertChefText(title, caption ?? "");
 
     const info = await lookUpVideo(youtubeId);
     if (info.durationSeconds !== null && info.durationSeconds > MAX_POST_SECONDS) {
         throw fail(400, `Videos can be up to one minute long. This one is ${Math.floor(info.durationSeconds / 60)}:${String(info.durationSeconds % 60).padStart(2, "0")}.`);
     }
     title ||= info.title.slice(0, 150) || "My latest dish";
-    assertNoContactDetails(title);
+    assertChefText(title);
 
     const [{ id }] = await db.insert(chefPosts).values({ chefId: chef.id, youtubeId, title, caption, durationSeconds: info.durationSeconds }).$returningId();
 

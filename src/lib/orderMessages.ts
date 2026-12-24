@@ -2,7 +2,7 @@ import { and, asc, eq, inArray } from "drizzle-orm";
 import { withTemplate } from "./templates";
 import { db } from "../db";
 import { chefs, orderMessages, orders } from "../db/schema";
-import { redactContactDetails } from "./contactGuard";
+import { redactChefText, redactContactDetails } from "./contactGuard";
 import { notify, notifyChef } from "./notify";
 import { progressForOrder } from "./orderProgress";
 
@@ -52,7 +52,9 @@ export async function listThreads(orderId: number, viewer: Viewer) {
 export async function postMessage(orderId: number, viewer: Viewer, chefIdInput: unknown, bodyInput: unknown) {
     const { order, isCustomer, chefId, progress, open } = await access(orderId, viewer);
     if (!open) throw fail(400, "This conversation is closed. Email us if you need help with the order.");
-    const body = typeof bodyInput === "string" ? redactContactDetails(bodyInput.trim().slice(0, 1000)) : "";
+    // Someone collecting their food (when admins allow it) needs to be told where to go.
+    const pickup = (order.deliveryAddress as { method?: string } | null)?.method === "pickup";
+    const body = typeof bodyInput === "string" ? (isCustomer || pickup ? redactContactDetails : redactChefText)(bodyInput.trim().slice(0, 1000)) : "";
     if (!body) throw fail(400, "Write a message first.");
     // A chef writes in their own thread; a customer picks which chef they're writing to.
     const threadChef = isCustomer ? Number(chefIdInput) || progress[0]?.chefId : chefId;

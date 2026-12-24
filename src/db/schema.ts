@@ -28,6 +28,8 @@ export const users = mysqlTable("users", {
     invitedBy: int("invited_by"),
     phone: varchar("phone", { length: 30 }),
     jobTitle: varchar("job_title", { length: 80 }),
+    // Goes up when the password changes or the account closes, which ends every earlier sign-in.
+    sessionVersion: int("session_version").default(0).notNull(),
     createdAt: timestamp("created_at").defaultNow().notNull(),
 }, (t) => ({ byReferral: index("users_referral_idx").on(t.referralCode) }));
 
@@ -88,7 +90,10 @@ export const chefs = mysqlTable("chefs", {
     avatar: text("avatar"),
     coverImage: text("cover_image"),
     phone: text("phone"),
+    // The full kitchen address, for deliveries and drivers. Never shown to the public.
     location: text("location"),
+    // The town or area customers see instead, such as "Salford". Worked out from the address when empty.
+    publicArea: varchar("public_area", { length: 60 }),
     // Private: found from the location text. The public site only gets a blurred position.
     latitude: double("latitude"),
     longitude: double("longitude"),
@@ -821,3 +826,194 @@ export const walletEntries = mysqlTable("wallet_entries", {
     payoutReference: varchar("payout_reference", { length: 120 }),
     createdAt: timestamp("created_at").defaultNow().notNull(),
 }, (t) => ({ byUser: index("wallet_user_idx").on(t.userId, t.status), byStatus: index("wallet_status_idx").on(t.status, t.type, t.createdAt), byOrder: index("wallet_order_idx").on(t.orderId) }));
+
+/**
+ * People who deliver orders for chefs. Anyone can apply (an admin approves them); a chef can also
+ * invite their own driver, who can deliver that chef's orders straight away and everyone else's once
+ * approved. Their position is only kept while they are online for jobs.
+ */
+export const drivers = mysqlTable("drivers", {
+    id: int("id").autoincrement().primaryKey(),
+    userId: int("user_id").references(() => users.id, { onDelete: "cascade" }).notNull(),
+    phone: varchar("phone", { length: 30 }),
+    vehicle: varchar("vehicle", { length: 20 }).default("car").notNull(), // bike | scooter | car | van | foot
+    area: varchar("area", { length: 120 }), // where they usually work, as they wrote it
+    // pending | approved | suspended | rejected
+    status: varchar("status", { length: 20 }).default("pending").notNull(),
+    statusNote: varchar("status_note", { length: 300 }),
+    referredByChefId: int("referred_by_chef_id").references(() => chefs.id, { onDelete: "set null" }),
+    // When the chef agreed to answer for this driver, who agreed, and which wording (lib/driverVouch.ts).
+    vouchedAt: timestamp("vouched_at"),
+    vouchedByName: varchar("vouched_by_name", { length: 120 }),
+    vouchVersion: varchar("vouch_version", { length: 20 }),
+    approvedAt: timestamp("approved_at"),
+    approvedBy: int("approved_by"),
+    // Taking jobs: how far they'll go to a kitchen, whether they're online, and where they are.
+    radiusMiles: int("radius_miles").default(5).notNull(),
+    online: boolean("online").default(false).notNull(),
+    lat: double("lat"),
+    lng: double("lng"),
+    locationUpdatedAt: timestamp("location_updated_at"),
+    stripeAccountId: varchar("stripe_account_id", { length: 64 }),
+    stripePayoutsEnabled: boolean("stripe_payouts_enabled").default(false).notNull(),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+}, (t) => ({ oneEach: unique("drivers_user_unique").on(t.userId), byStatus: index("drivers_status_idx").on(t.status, t.online) }));
+
+/**
+ * A driver job: taking one chef's part of an order from their kitchen to the customer. A chef (or an
+ * admin) asks nearby drivers or picks one; the driver collects, delivers and is paid the fee once the
+ * customer confirms.
+ */
+export const deliveries = mysqlTable("deliveries", {
+    id: int("id").autoincrement().primaryKey(),
+    orderId: int("order_id").references(() => orders.id, { onDelete: "cascade" }).notNull(),
+    chefId: int("chef_id").references(() => chefs.id, { onDelete: "cascade" }).notNull(),
+    driverId: int("driver_id").references(() => drivers.id, { onDelete: "set null" }),
+    // requested (open to nearby drivers) | assigned | picked_up | delivered | cancelled
+    status: varchar("status", { length: 20 }).default("requested").notNull(),
+    requestedBy: varchar("requested_by", { length: 10 }).default("chef").notNull(), // chef | admin
+    fee: double("fee").notNull(),
+    assignedAt: timestamp("assigned_at"),
+    pickedUpAt: timestamp("picked_up_at"),
+    deliveredAt: timestamp("delivered_at"),
+    cancelledAt: timestamp("cancelled_at"),
+    // pending (until the customer confirms) | due | processing | paid | held | void
+    payoutStatus: varchar("payout_status", { length: 20 }).default("pending").notNull(),
+    payMethod: varchar("pay_method", { length: 10 }),
+    stripeTransferId: varchar("stripe_transfer_id", { length: 64 }),
+    payoutError: varchar("payout_error", { length: 300 }),
+    // The chef who answered for the driver when the job was given, kept as it was then.
+    vouch: json("vouch").$type<{ chefId: number; chefName: string; name: string | null; at: string; version: string }>(),
+    paidAt: timestamp("paid_at"),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+}, (t) => ({ onePerPart: unique("deliveries_part_unique").on(t.orderId, t.chefId), byDriver: index("deliveries_driver_idx").on(t.driverId, t.status), byStatus: index("deliveries_status_idx").on(t.status) }));
+
+/**
+ * The lasting record of each delivery, for complaints and legal claims. Rows are only added, and don't
+ * reference the order or driver, so they outlive both. Names are kept as they were at the time.
+ */
+export const deliveryEvents = mysqlTable("delivery_events", {
+    id: int("id").autoincrement().primaryKey(),
+    orderId: int("order_id").notNull(),
+    chefId: int("chef_id"), // Null when it covers the whole order
+    type: varchar("type", { length: 30 }).notNull(), // See lib/deliveryRecords.ts
+    actorRole: varchar("actor_role", { length: 10 }).notNull(), // chef | driver | admin | customer | system
+    actorName: varchar("actor_name", { length: 255 }),
+    driverId: int("driver_id"),
+    driverName: varchar("driver_name", { length: 255 }),
+    detail: varchar("detail", { length: 1000 }),
+    lat: double("lat"),
+    lng: double("lng"),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+}, (t) => ({ byOrder: index("delivery_events_order_idx").on(t.orderId), byDate: index("delivery_events_date_idx").on(t.createdAt) }));
+
+// Where the food went between the kitchen and the door, as the driver's (or chef's) phone reported it.
+export const deliveryPoints = mysqlTable("delivery_points", {
+    id: int("id").autoincrement().primaryKey(),
+    orderId: int("order_id").notNull(),
+    chefId: int("chef_id").notNull(),
+    driverId: int("driver_id"), // Null when the chef delivered it
+    lat: double("lat").notNull(),
+    lng: double("lng").notNull(),
+    recordedAt: timestamp("recorded_at").defaultNow().notNull(),
+}, (t) => ({ byPart: index("delivery_points_part_idx").on(t.orderId, t.chefId), byDate: index("delivery_points_date_idx").on(t.recordedAt), byDriver: index("delivery_points_driver_idx").on(t.driverId) }));
+
+// Orders whose records are kept for a dispute: nothing on them is deleted while a row is here.
+export const deliveryHolds = mysqlTable("delivery_holds", {
+    orderId: int("order_id").primaryKey(),
+    reason: varchar("reason", { length: 500 }).notNull(),
+    heldBy: varchar("held_by", { length: 255 }).notNull(),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+});
+
+// === CHEF CONTRACTS ===
+// Each version of the contract chefs sign. MYUKCHEF's people sign a version once; it then goes to every
+// chef already signed. Changing the words removes those signatures, so nobody signs text they haven't seen.
+export const contracts = mysqlTable("contracts", {
+    id: int("id").autoincrement().primaryKey(),
+    title: varchar("title", { length: 150 }).notNull(),
+    clauses: json("clauses").$type<{ heading: string; text: string }[]>().notNull(),
+    company: varchar("company", { length: 600 }), // The legal name, number and address it's made with
+    readyAt: timestamp("ready_at"), // When the last of MYUKCHEF's signatures was added
+    archivedAt: timestamp("archived_at"),
+    createdBy: varchar("created_by", { length: 255 }),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+    updatedAt: timestamp("updated_at").defaultNow().notNull(),
+});
+
+export const contractSignatories = mysqlTable("contract_signatories", {
+    id: int("id").autoincrement().primaryKey(),
+    contractId: int("contract_id").references(() => contracts.id, { onDelete: "cascade" }).notNull(),
+    role: varchar("role", { length: 10 }).notNull(), // admin | ceo | lawyer
+    name: varchar("name", { length: 150 }).notNull(),
+    jobTitle: varchar("job_title", { length: 150 }),
+    email: varchar("email", { length: 255 }).notNull(),
+    // Only a fingerprint of the emailed link is kept, so nobody can sign for someone else from here.
+    tokenHash: varchar("token_hash", { length: 64 }),
+    tokenExpiresAt: timestamp("token_expires_at"),
+    askedAt: timestamp("asked_at"),
+    signature: varchar("signature", { length: 150 }),
+    signedAt: timestamp("signed_at"),
+    signedIp: varchar("signed_ip", { length: 60 }),
+    contentHash: varchar("content_hash", { length: 64 }),
+}, (t) => ({ oneEach: unique("contract_signatories_role").on(t.contractId, t.role), byToken: index("contract_signatories_token_idx").on(t.tokenHash) }));
+
+// The copy one chef was sent. It holds the full wording and signatures, so it never changes afterwards.
+export const chefContracts = mysqlTable("chef_contracts", {
+    id: int("id").autoincrement().primaryKey(),
+    chefId: int("chef_id").notNull(),
+    contractId: int("contract_id").notNull(),
+    status: varchar("status", { length: 12 }).default("sent").notNull(), // sent | signed | withdrawn
+    snapshot: json("snapshot").$type<ContractSnapshot>().notNull(),
+    contentHash: varchar("content_hash", { length: 64 }).notNull(),
+    sentBy: varchar("sent_by", { length: 255 }),
+    sentAt: timestamp("sent_at").defaultNow().notNull(),
+    viewedAt: timestamp("viewed_at"),
+    signature: varchar("signature", { length: 150 }),
+    signedAt: timestamp("signed_at"),
+    signedIp: varchar("signed_ip", { length: 60 }),
+    signedDevice: varchar("signed_device", { length: 300 }),
+}, (t) => ({ byChef: index("chef_contracts_chef_idx").on(t.chefId) }));
+
+export interface ContractSnapshot {
+    title: string;
+    company: string;
+    clauses: { heading: string; text: string }[];
+    signatures: { role: string; name: string; jobTitle: string | null; signature: string; signedAt: string }[];
+    chef: { legalName: string; tradingName: string; address: string };
+}
+
+// The checks an admin makes by hand before a chef can be sent their contract: who checked, and when.
+export const chefChecks = mysqlTable("chef_checks", {
+    chefId: int("chef_id").references(() => chefs.id, { onDelete: "cascade" }).notNull(),
+    check: varchar("check_key", { length: 20 }).notNull(), // identity | right_to_work | council
+    checkedBy: varchar("checked_by", { length: 255 }).notNull(),
+    checkedAt: timestamp("checked_at").defaultNow().notNull(),
+}, (t) => ({ pk: primaryKey({ columns: [t.chefId, t.check] }) }));
+
+// === EVENT CONTRACTS ===
+// A chef's own written contract with a customer for one event, once the customer has accepted their quote.
+// The booking's details are copied in when it's sent, so later changes can't alter what was signed.
+export const eventContracts = mysqlTable("event_contracts", {
+    id: int("id").autoincrement().primaryKey(),
+    quoteId: int("quote_id").references(() => eventQuotes.id, { onDelete: "cascade" }).notNull(),
+    status: varchar("status", { length: 12 }).default("draft").notNull(), // draft | sent | changes | signed
+    clauses: json("clauses").$type<{ heading: string; text: string }[]>().notNull(),
+    facts: json("facts").$type<EventContractFacts>(),
+    contentHash: varchar("content_hash", { length: 64 }),
+    chefSignature: varchar("chef_signature", { length: 150 }),
+    chefSignedAt: timestamp("chef_signed_at"),
+    chefSignedIp: varchar("chef_signed_ip", { length: 60 }),
+    customerSignature: varchar("customer_signature", { length: 150 }),
+    customerSignedAt: timestamp("customer_signed_at"),
+    customerSignedIp: varchar("customer_signed_ip", { length: 60 }),
+    changesNote: varchar("changes_note", { length: 1000 }),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+    updatedAt: timestamp("updated_at").defaultNow().notNull(),
+}, (t) => ({ byQuote: index("event_contracts_quote_idx").on(t.quoteId) }));
+
+export interface EventContractFacts {
+    eventName: string; date: string; time: string; guests: string; venue: string;
+    chefName: string; customerName: string;
+    items: { label: string; amount: number }[]; serviceFee: number; total: number; attends: string;
+}

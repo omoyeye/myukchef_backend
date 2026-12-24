@@ -5,9 +5,10 @@ import { db } from "../db";
 import { chefProducts, chefReviews, chefs, eventQuotes, events, mealPlans, mealPlanWeeks, orderItems, orders, products, users } from "../db/schema";
 import { getUserId, requireAdmin, requireAuth } from "../lib/auth";
 import { notifyChef, notify } from "../lib/mealPlans";
-import { assertNoContactDetails } from "../lib/contactGuard";
+import { assertChefText, assertNoContactDetails } from "../lib/contactGuard";
 import { badRequest } from "../lib/pricing";
 import { rateLimit } from "../lib/rateLimit";
+import { publicName } from "../lib/people";
 
 const router = Router();
 
@@ -52,10 +53,6 @@ const stars = (value: unknown) => {
 };
 
 // Reviewers appear as "Sam T." so their full name isn't published.
-const shortName = (name: string | null) => {
-    const [first, last] = (name ?? "Customer").trim().split(/\s+/);
-    return last ? `${first} ${last[0].toUpperCase()}.` : first;
-};
 
 const average = (values: (number | null)[]) => {
     const known = values.filter((v): v is number => v !== null);
@@ -91,7 +88,7 @@ router.get("/chef/:chefId", async (req, res) => {
             chefReply: review.chefReply,
             createdAt: review.createdAt,
             updatedAt: review.updatedAt,
-            author: shortName(name),
+            author: publicName(name),
         })),
     });
 });
@@ -152,7 +149,7 @@ router.get("/received", requireAuth, async (req, res) => {
         .innerJoin(users, eq(chefReviews.userId, users.id))
         .where(and(eq(chefReviews.chefId, chef.id), eq(chefReviews.status, "published")))
         .orderBy(desc(chefReviews.createdAt));
-    res.json(rows.map(({ review, name }) => ({ ...review, author: shortName(name) })));
+    res.json(rows.map(({ review, name }) => ({ ...review, author: publicName(name) })));
 });
 
 // POST /chef-reviews/:id/reply: a chef's public reply
@@ -161,7 +158,7 @@ router.post("/:id/reply", requireAuth, rateLimit(20, 60_000), async (req, res) =
     const [review] = await db.select().from(chefReviews).where(eq(chefReviews.id, Number(req.params.id))).limit(1);
     if (!review || !chef || review.chefId !== chef.id) return res.status(404).json({ error: "Review not found" });
     const reply = String(req.body.reply ?? "").trim().slice(0, 500);
-    assertNoContactDetails(reply);
+    assertChefText(reply);
     await db.update(chefReviews).set({ chefReply: reply || null, chefRepliedAt: reply ? new Date() : null }).where(eq(chefReviews.id, review.id));
     if (reply) await withTemplate("review.chef_replied", { reply: reply.slice(0, 120) }, () => notify(review.userId, "Your chef replied to your review", reply.slice(0, 120), `/chefs/${chef.id}`));
     res.json({ chefReply: reply || null });

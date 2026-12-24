@@ -1,4 +1,4 @@
-import { eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, ne } from "drizzle-orm";
 import { db } from "../db";
 import { discounts, orders, siteSettings } from "../db/schema";
 
@@ -31,7 +31,7 @@ async function readSettings(keys: string[]) {
 }
 
 export async function getOrderSettings() {
-    const s = await readSettings(["delivery_config", "operational_status", "loyalty_config"]);
+    const s = await readSettings(["collection_config", "delivery_config", "operational_status", "loyalty_config"]);
     const d = s.delivery_config ?? {};
     return {
         delivery: {
@@ -41,6 +41,8 @@ export async function getOrderSettings() {
             minOrder: Number(d.minOrder ?? DELIVERY_DEFAULTS.minOrder),
             tiers: cleanTiers(d.tiers),
         },
+        // Off unless an admin turns it on: collecting means going to the chef's home.
+        collection: s.collection_config?.enabled === true,
         isOpen: s.operational_status?.isOpen ?? true,
         loyalty: { enabled: s.loyalty_config?.enabled ?? true, earnRatio: Number(s.loyalty_config?.earnRatio ?? 10) },
     };
@@ -53,7 +55,8 @@ export async function validateDiscount(code: string, amount: number, userId: num
     if (amount < (discount.minOrderAmount ?? 0)) throw badRequest(`Minimum order amount for this code is £${discount.minOrderAmount}`);
     if (discount.isFirstOrderOnly) {
         if (!userId) throw badRequest("Please log in to use this first-order discount");
-        const previous = await db.select({ id: orders.id }).from(orders).where(eq(orders.userId, userId)).limit(1);
+        // An order that was cancelled, or whose payment failed, doesn't use up their first-order discount.
+        const previous = await db.select({ id: orders.id }).from(orders).where(and(eq(orders.userId, userId), ne(orders.status, "cancelled"))).limit(1);
         if (previous.length > 0) throw badRequest("This discount is only for your first order");
     }
     return discount;

@@ -31,3 +31,11 @@ export function peopleLabel(row: { adults?: number | null; kids?: number | null 
     const k = kids ? `${kids} child${kids === 1 ? "" : "ren"}` : "";
     return [a, k].filter(Boolean).join(" and ");
 }
+
+/** How a customer appears in public, such as on a review: "Sam T.", never their full name. */
+export const publicName = (name: string | null | undefined) => {
+    const words = (name ?? "").trim().split(/\s+/).filter(Boolean);
+    if (!words.length) return "Customer";
+    const last = words.length > 1 ? words[words.length - 1]! : "";
+    return last ? `${words[0]} ${last[0]!.toUpperCase()}.` : words[0]!;
+};

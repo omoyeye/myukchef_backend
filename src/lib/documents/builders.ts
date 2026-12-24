@@ -1,7 +1,10 @@
+import path from "node:path";
+import sharp from "sharp";
 import { and, eq, inArray } from "drizzle-orm";
 import { db } from "../../db";
-import { chefInvoices, chefProducts, chefs, eventQuotes, events, mealPlans, mealPlanWeeks, orderItems, orders, products, users } from "../../db/schema";
+import { chefInvoices, chefProducts, chefs, deliveries, drivers, eventQuotes, events, mealPlans, mealPlanWeeks, orderItems, orders, products, users } from "../../db/schema";
 import { getBrand } from "../mail";
+import { deliveryRecord, logDelivery, type DeliveryEventType } from "../deliveryRecords";
 import type { DocLine, DocModel, DocTotal } from "./pdf";
 
 /**
@@ -259,5 +262,120 @@ export async function payoutDocument(invoiceId: number, viewer: { chefId: number
         ],
         footnote: "A record of a payment between MYUKCHEF and an independent chef who sells through the platform, under the MYUKCHEF chef agreement. Chefs are responsible for their own tax. Keep this for your records.",
         filename: `MYUKCHEF-${paid ? "receipt" : "invoice"}-${paid && inv.receiptNumber ? inv.receiptNumber : inv.number}.pdf`,
+    };
+}
+
+/** A driver's statement or receipt for one delivery job. Only for that driver and admins. */
+export async function deliveryDocument(jobId: number, viewer: { driverId: number | null; admin: boolean }): Promise<DocModel> {
+    const [row] = await db.select({ job: deliveries, driverName: users.name, chefName: chefs.displayName })
+        .from(deliveries).innerJoin(chefs, eq(chefs.id, deliveries.chefId))
+        .leftJoin(drivers, eq(drivers.id, deliveries.driverId)).leftJoin(users, eq(users.id, drivers.userId))
+        .where(eq(deliveries.id, jobId)).limit(1);
+    if (!row || (!viewer.admin && row.job.driverId !== viewer.driverId)) throw fail(404, "Delivery not found");
+    const { job } = row;
+    const paid = job.payoutStatus === "paid";
+    const voided = job.payoutStatus === "void";
+    const number = `${paid ? "RCT" : "STM"}-D-${String(job.id).padStart(6, "0")}`;
+    const statusLabel: Record<string, [string, "paid" | "due" | "void" | "info"]> = {
+        paid: ["Paid", "paid"], void: ["Not payable", "void"], held: ["On hold", "due"], due: ["Being paid", "info"], processing: ["Being paid", "info"], pending: ["Waiting for the customer", "info"],
+    };
+    const [label, tone] = statusLabel[job.payoutStatus] ?? ["Being paid", "info"];
+    return {
+        title: paid ? "Delivery receipt" : "Delivery statement",
+        number,
+        refs: [`Order #${job.orderId}`, job.deliveredAt ? `Delivered ${day(job.deliveredAt)}` : null],
+        status: { label, tone },
+        stamp: paid ? "PAID" : voided ? "CANCELLED" : undefined,
+        parties: [
+            await fromUs(),
+            { heading: paid ? "Paid to" : "Payable to", lines: [row.driverName ?? "Driver", "Independent delivery driver"] },
+            { heading: "Details", lines: [
+                `Collected from ${row.chefName}`,
+                job.pickedUpAt ? `Collected ${dayTime(job.pickedUpAt)}` : null,
+                job.deliveredAt ? `Handed over ${dayTime(job.deliveredAt)}` : null,
+                job.paidAt ? `Paid ${dayTime(job.paidAt)}` : null,
+                paid ? (job.payMethod === "stripe" ? "To the driver's Stripe account" : "By bank transfer") : null,
+            ] },
+        ],
+        lines: [{ label: `Delivery of order #${job.orderId}`, note: `From ${row.chefName}'s kitchen to the customer`, amount: job.fee }],
+        totals: [{ label: paid ? "Paid to driver" : "Due to driver", amount: job.fee, strong: true }],
+        notes: [
+            job.stripeTransferId ? `Stripe transfer ${job.stripeTransferId}` : null,
+            job.payoutStatus === "pending" ? "Paid once the customer confirms they received their food." : null,
+        ],
+        footnote: "A record of a payment between MYUKCHEF and an independent driver who delivers through the platform. Drivers are responsible for their own tax. Keep this for your records.",
+        filename: `MYUKCHEF-${paid ? "receipt" : "statement"}-${number}.pdf`,
+    };
+}
+
+// ===== Admins: the record of a delivery =====
+
+/** What each step on a delivery record is called. The website's version is in lib/deliveryRecord.ts. */
+const STEP: Record<DeliveryEventType, string> = {
+    requested: "Asked drivers nearby", assigned: "Gave the job to a driver", accepted: "Driver accepted the job", declined: "Driver turned the job down",
+    driver_cancelled: "Driver taken off the job", order_cancelled: "Order cancelled", collected: "Driver collected the food", sent_out: "Chef set off with the food",
+    ready: "Ready for the customer to collect", delivered: "Handed over", wrong_code: "Wrong delivery code entered", code_checked: "Customer's delivery code accepted",
+    code_waived: "Delivery code not required", confirmed: "Customer confirmed they received it", auto_confirmed: "Taken as received", problem: "Customer reported a problem",
+    hold_set: "Record kept for a dispute", hold_removed: "Record no longer kept for a dispute", downloaded: "Record downloaded",
+};
+const WHO: Record<string, string> = { chef: "Chef", driver: "Driver", admin: "MYUKCHEF", customer: "Customer", system: "Automatic" };
+const stamp = (d: Date | string) => new Date(d).toLocaleString("en-GB", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit", timeZone: "Europe/London" });
+
+/** The handover photo as a JPEG the PDF can hold. Null when the file is missing. */
+async function proofImage(url: string | null): Promise<Buffer | null> {
+    if (!url || !/^\/uploads\/[\w.-]+$/.test(url)) return null;
+    const file = path.join(path.resolve(process.env.UPLOAD_DIR || path.join(process.cwd(), "uploads")), path.basename(url));
+    return sharp(file).rotate().resize({ width: 1000, withoutEnlargement: true }).jpeg({ quality: 80 }).toBuffer().catch(() => null);
+}
+
+/** Everything on record about an order's delivery, for a complaint, insurer or court. Downloading it is recorded too. */
+export async function deliveryRecordDocument(orderId: number, userId: number): Promise<DocModel> {
+    await logDelivery({ orderId, type: "downloaded", by: "admin", userId });
+    const r = await deliveryRecord(orderId);
+    const many = r.parts.length > 1;
+    const from = (chefName: string) => (many ? ` from ${chefName}` : "");
+    const photos = (await Promise.all(r.parts.map(async (p) => ({ caption: `Handover photo${from(p.chefName)}`, image: await proofImage(p.proof) })))).filter((p): p is { caption: string; image: Buffer } => !!p.image);
+    const number = `DEL-${pad(orderId)}`;
+    return {
+        title: "Delivery record",
+        number,
+        refs: [`Order #${orderId}`, `Placed ${dayTime(r.placedAt)}`, `Made ${dayTime(new Date())}`],
+        status: r.hold ? { label: "Kept for a dispute", tone: "due" } : undefined,
+        parties: [
+            { heading: "Customer", lines: [r.customer.name ?? "Details removed", r.customer.address, r.customer.phone] },
+            { heading: many ? "Kitchens" : "Kitchen", lines: r.parts.flatMap((p) => [p.chefName, p.chefAddress]) },
+            { heading: "Delivered by", lines: r.parts.flatMap((p) => (p.driver ? [`${p.driver.name ?? "Driver"} (${p.driver.vehicle === "foot" ? "on foot" : p.driver.vehicle})`, p.driver.phone, p.vouch ? `Vouched for by ${p.vouch.chefName}` : null] : [`${p.chefName} (the chef)`])) },
+        ],
+        lines: [],
+        totals: [],
+        timeline: [{
+            heading: "What happened",
+            steps: r.events.length ? r.events.map((e) => ({
+                at: stamp(e.at),
+                label: `${STEP[e.type as DeliveryEventType] ?? e.type}${e.chefId ? from(r.parts.find((p) => p.chefId === e.chefId)?.chefName ?? "a chef") : ""}`,
+                note: [
+                    `${WHO[e.by] ?? e.by}${e.name ? `: ${e.name}` : ""}`,
+                    e.driverName && e.driverName !== e.name ? `Driver: ${e.driverName}` : null,
+                    e.detail,
+                    e.place ? `At ${e.place.lat.toFixed(5)}, ${e.place.lng.toFixed(5)}` : null,
+                ].filter(Boolean).join(" · "),
+            })) : [{ at: "", label: "No steps were recorded for this order." }],
+        }],
+        routes: r.parts.map((p) => ({
+            heading: `Route${from(p.chefName)}`,
+            points: p.route,
+            kitchen: p.kitchen,
+            door: r.destination,
+            note: p.route.length ? `${p.route.length} positions, from ${stamp(p.route[0]!.at)} to ${stamp(p.route[p.route.length - 1]!.at)}.` : "No route was recorded: the phone didn't share its location.",
+        })),
+        photos,
+        notes: [
+            r.hold ? `Kept since ${dayTime(r.hold.at)} by ${r.hold.by}: ${r.hold.reason}` : null,
+            ...r.parts.map((p) => (p.vouch ? `Responsibility for the driver${from(p.chefName)}: ${p.vouch.name ?? p.vouch.chefName}, of ${p.vouch.chefName}, agreed on ${dayTime(p.vouch.at)} to answer for this driver (wording ${p.vouch.version}). They agreed: ${p.vouch.terms.join(" ")}` : null)),
+            ...r.parts.map((p) => (p.customerIssue ? `The customer's report${from(p.chefName)}: ${p.customerIssue}` : null)),
+        ],
+        footnote: `Times are UK time, taken from MYUKCHEF's server. Positions are as reported by the driver's or chef's phone, and can be wrong or missing where its signal was poor. The drawing shows positions to scale without streets.`,
+        filename: `MYUKCHEF-delivery-record-${number}.pdf`,
+        confidential: true,
     };
 }

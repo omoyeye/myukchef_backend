@@ -5,7 +5,7 @@
  * Placeholders are written {{name}}. Each template lists the ones it can use.
  */
 
-export type Audience = "customer" | "chef" | "admin";
+export type Audience = "customer" | "chef" | "admin" | "driver";
 export type Channel = "inApp" | "push" | "email" | "sms";
 
 export interface TemplateDef {
@@ -154,6 +154,10 @@ export const TEMPLATES: TemplateDef[] = [
         "{{eventName}} is paid in full. You can now see the venue, date and time. Your payout follows from MYUKCHEF."),
     t("event.cancelled_chef", "Events", "chef", "Event cancelled", ["eventName", "cancelledBy"], "Event cancelled", "{{eventName}} was cancelled by {{cancelledBy}}. You no longer need to prepare for it."),
 
+    t("event.contract_sent", "Events", "customer", "Chef sent a contract", ["eventName", "chefName"], "{{chefName}} sent you a contract", "Please read and sign the contract for {{eventName}}, or ask for a change."),
+    t("event.contract_signed", "Events", "chef", "Customer signed the contract", ["eventName"], "Your contract is signed", "The customer signed your contract for {{eventName}}."),
+    t("event.contract_changes", "Events", "chef", "Customer asked to change the contract", ["eventName", "note"], "A change to your contract", "The customer for {{eventName}} asked: {{note}}"),
+
     // ===== Messages =====
     t("message.order_to_chef", "Messages", "chef", "Customer messaged about an order", ["orderId", "preview"], "Message about order #{{orderId}}", "{{preview}}"),
     t("message.order_to_customer", "Messages", "customer", "Chef messaged about an order", ["orderId", "chefName", "preview"], "{{chefName}} sent a message about order #{{orderId}}", "{{preview}}"),
@@ -166,6 +170,10 @@ export const TEMPLATES: TemplateDef[] = [
     t("chef.application_received", "Chefs", "chef", "Application received", [], "We've got your application",
         "Our team will review it soon. In the meantime, add your food safety and payout details in the Chef Portal."),
     t("chef.account_approved", "Chefs", "chef", "Chef approved", [], "You're approved", "Welcome to MYUKCHEF. You can now add dishes and take bookings."),
+    t("chef.contract_sent", "Chefs", "chef", "Contract to sign", [], "Your chef contract is ready to sign",
+        "You've passed our checks. Read and sign your contract in the Chef Portal, and we'll do the final approval."),
+    t("contract.sign_request", "Chefs", "admin", "Ask the CEO or lawyer to sign", ["name", "title"], "Please read and sign: {{title}}",
+        "Hello {{name}},\n\nMYUKCHEF would like you to read and sign its {{title}}. The link below is only for you and works for 14 days. Please don't forward it.", { channels: EMAIL_ONLY, unavailable: ["inApp", "push", "sms"] }),
     t("chef.account_suspended", "Chefs", "chef", "Chef suspended", ["reason"], "Your chef account is suspended", "{{reason}}"),
     t("chef.account_rejected", "Chefs", "chef", "Application not approved", ["reason"], "About your chef application", "{{reason}}"),
     t("chef.dish_approved", "Chefs", "chef", "Dish approved", ["dishName"], "Your dish is live", "{{dishName}} is now on sale."),
@@ -188,6 +196,25 @@ export const TEMPLATES: TemplateDef[] = [
     t("payout.cancelled", "Payouts", "chef", "Invoice cancelled", ["invoiceNumber", "reason"], "{{invoiceNumber}} cancelled", "{{reason}}"),
     t("payout.event_paid", "Payouts", "chef", "Event payout sent", ["amount", "eventName"], "Your payout has been sent", "MYUKCHEF has paid you £{{amount}} for {{eventName}}."),
 
+    // ===== Drivers =====
+    t("driver.invite", "Drivers", "driver", "Invited by a chef", ["firstName", "chefName"], "{{chefName}} has added you as a driver",
+        "Hi {{firstName}},\n\n{{chefName}} has added you as a driver on MYUKCHEF, so you can deliver their orders. Set your password to sign in to the driver portal, then go online to receive jobs.\n\nThe link works for 7 days.",
+        { channels: EMAIL_ONLY, unavailable: ["inApp", "push", "sms"] }),
+    t("driver.job_nearby", "Drivers", "driver", "Job near you", ["orderId", "area", "fee", "miles"], "Job nearby: £{{fee}}", "A delivery from {{area}} is ready to take. First to accept gets it.", { channels: { inApp: true, push: true, email: false, sms: false } }),
+    t("driver.job_assigned", "Drivers", "driver", "Job given to you", ["orderId", "chefName", "fee"], "New job: order #{{orderId}}", "{{chefName}} has given you order #{{orderId}} to deliver, for £{{fee}}. Open it to see where to collect it."),
+    t("driver.job_cancelled", "Drivers", "driver", "Job cancelled", ["orderId", "reason"], "Order #{{orderId}} cancelled", "You don't need to collect order #{{orderId}}. {{reason}}"),
+    t("driver.paid", "Drivers", "driver", "Driver paid", ["amount", "orderId", "method"], "You've been paid £{{amount}}", "MYUKCHEF has paid you for delivering order #{{orderId}} {{method}}. Your receipt is ready."),
+    t("driver.status_approved", "Drivers", "driver", "Driver approved", ["note"], "You're approved to deliver", "Welcome to MYUKCHEF. Go online in the driver app to see jobs near you."),
+    t("driver.status_suspended", "Drivers", "driver", "Driver paused", ["note"], "Your driver account is paused", "{{note}}"),
+    t("driver.status_rejected", "Drivers", "driver", "Application not accepted", ["note"], "Your driver application", "We can't approve your application right now. {{note}}"),
+    t("driver.status_pending", "Drivers", "driver", "Back under review", ["note"], "Your driver account is under review", "We'll let you know when it's approved."),
+    t("driver.joined_team", "Drivers", "driver", "Added to a chef's team", ["chefName"], "{{chefName}} added you as their driver", "{{chefName}} now vouches for you. If you don't know them, leave their team from your driver account."),
+    t("driver.left_team", "Drivers", "driver", "Taken off a chef's team", ["chefName"], "You're no longer on {{chefName}}'s team", "{{chefName}} no longer vouches for you. You can still take jobs from any chef once MYUKCHEF has approved you."),
+    t("chef.driver_left", "Drivers", "chef", "A driver left your team", ["driverName"], "{{driverName}} left your team", "You no longer answer for their deliveries. Their past deliveries stay on record."),
+    t("chef.driver_accepted", "Drivers", "chef", "A driver took your job", ["orderId", "driverName"], "{{driverName}} is collecting order #{{orderId}}", "{{driverName}} accepted the delivery and is on their way to your kitchen."),
+    t("chef.driver_declined", "Drivers", "chef", "A driver turned down your job", ["orderId", "driverName"], "{{driverName}} can't take order #{{orderId}}", "The job is open to other drivers nearby again. You can also choose someone else."),
+    t("chef.driver_delivered", "Drivers", "chef", "Your driver delivered", ["orderId"], "Order #{{orderId}} delivered", "Your driver handed the order over. We've asked the customer to confirm."),
+
     // ===== Team alerts (Super Admin) =====
     t("admin.plan_week_paid", "Team alerts", "admin", "Meal plan week paid", ["planId", "week", "amount", "chefName", "how"], "Meal plan #{{planId}}: week {{week}} paid", "£{{amount}} {{how}}. {{chefName}} has been told to cook."),
     t("admin.plan_week_unpaid", "Team alerts", "admin", "Meal plan week unpaid at cut-off", ["planId", "week", "amount"], "Meal plan #{{planId}}: week {{week}} unpaid", "£{{amount}} wasn't paid by the cut-off. The chef has been told to wait."),
@@ -204,10 +231,14 @@ export const TEMPLATES: TemplateDef[] = [
     t("admin.order_cancelled_by_customer", "Team alerts", "admin", "Customer cancelled", ["orderId", "total"], "Order #{{orderId}} cancelled by the customer", "The order was cancelled before cooking started."),
     t("admin.invoice_submitted", "Team alerts", "admin", "Invoice submitted", ["chefName", "invoiceNumber", "amount"], "Invoice {{invoiceNumber}} submitted",
         "{{chefName}} submitted {{invoiceNumber}} for £{{amount}}."),
+    t("admin.driver_applied", "Team alerts", "admin", "New driver", ["name", "area"], "New driver application: {{name}}", "{{name}} ({{area}}) applied to deliver for MYUKCHEF. Check and approve them."),
+    t("admin.pay_driver_by_bank", "Team alerts", "admin", "Pay a driver by bank", ["orderId", "amount", "reason"], "Pay a driver by bank transfer", "Order #{{orderId}}, £{{amount}}: {{reason}}"),
     t("admin.pay_by_bank", "Team alerts", "admin", "Pay a chef by bank", ["chefName", "invoiceNumber", "amount", "reason"], "Pay {{chefName}} by bank transfer", "{{invoiceNumber}}, £{{amount}}: {{reason}}"),
     t("admin.chef_applied", "Team alerts", "admin", "New chef application", ["chefName"], "New chef application", "{{chefName}} has applied to join."),
     t("admin.dish_to_review", "Team alerts", "admin", "Dish to review", ["chefName", "dishName"], "New dish to review", "{{chefName}} added {{dishName}}."),
     t("admin.chef_details_updated", "Team alerts", "admin", "Chef details to check", ["chefName"], "Chef details to check", "{{chefName}} has updated their food safety and payout details."),
+    t("admin.contract_signed", "Team alerts", "admin", "Chef signed their contract", ["chefName"], "{{chefName}} signed their contract", "They've passed every check and signed. You can now approve them."),
+    t("admin.contract_ready", "Team alerts", "admin", "Contract ready to send", ["title"], "The chef contract is ready", "{{title}} has all three signatures and can be sent to chefs."),
     t("admin.credential_to_check", "Team alerts", "admin", "Certificate to check", ["chefName", "title"], "Certificate to check", "{{chefName}} added or updated: {{title}}."),
     t("admin.event_booked", "Team alerts", "admin", "New event booking", ["eventName", "chefCount"], "New event booking", "{{eventName}} needs quotes from {{chefCount}} chef(s)."),
     t("admin.event_quotes_confirmed", "Team alerts", "admin", "Event quotes confirmed", ["eventName", "total"], "Quotes confirmed", "{{eventName}} is confirmed at £{{total}} and awaiting payment."),

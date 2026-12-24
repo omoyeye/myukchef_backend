@@ -5,7 +5,7 @@ import { and, count, desc, eq, isNull, like, ne, or } from "drizzle-orm";
 import { db } from "../db";
 import { chefs, users } from "../db/schema";
 import { erasePersonalData, openCommitments } from "../lib/accountData";
-import { getUserId, isAdmin, isValidEmail, MIN_PASSWORD_LENGTH, normaliseEmail, requireAdmin } from "../lib/auth";
+import { endSessions, getUserId, isAdmin, isValidEmail, normaliseEmail, passwordProblem, requireAdmin } from "../lib/auth";
 
 const TEAM_ONLY = "Admins are added and changed under Settings, Team and roles, by a Super Admin.";
 
@@ -44,9 +44,8 @@ router.post("/", async (req, res, next) => {
         if (!name || !isValidEmail(email)) return res.status(400).json({ error: "A name and valid email are required" });
         if (!ROLES.includes(role)) return res.status(400).json({ error: "Invalid role" });
         if (role === "admin") return res.status(400).json({ error: TEAM_ONLY });
-        if (password && String(password).length < MIN_PASSWORD_LENGTH) {
-            return res.status(400).json({ error: `Password must be at least ${MIN_PASSWORD_LENGTH} characters` });
-        }
+        const problem = password ? passwordProblem(password) : null;
+        if (problem) return res.status(400).json({ error: problem });
         const existing = await db.select({ id: users.id }).from(users).where(eq(users.email, email)).limit(1);
         if (existing.length > 0) return res.status(400).json({ error: "Email already in use" });
 
@@ -72,9 +71,8 @@ router.put("/:id", async (req, res, next) => {
         // Admin accounts are managed in Team and roles; only a Super Admin may touch them here.
         if (role !== undefined && (role === "admin") !== (existing.role === "admin")) return res.status(400).json({ error: TEAM_ONLY });
         if (existing.role === "admin" && !(await isAdmin(getUserId(req)))) return res.status(403).json({ error: TEAM_ONLY });
-        if (password && String(password).length < MIN_PASSWORD_LENGTH) {
-            return res.status(400).json({ error: `Password must be at least ${MIN_PASSWORD_LENGTH} characters` });
-        }
+        const problem = password ? passwordProblem(password) : null;
+        if (problem) return res.status(400).json({ error: problem });
         if (existing.role === "admin" && role && role !== "admin" && (await adminCount()) <= 1) {
             return res.status(400).json({ error: "You can't remove the last admin" });
         }
@@ -91,6 +89,7 @@ router.put("/:id", async (req, res, next) => {
             ...(password ? { password: await bcrypt.hash(password, 10) } : {}),
         }).where(eq(users.id, id));
 
+        if (password) await endSessions(id);
         const [updated] = await db.select(SAFE_COLUMNS).from(users).where(eq(users.id, id)).limit(1);
         res.json(updated);
     } catch (error) { next(error); }
@@ -115,6 +114,7 @@ router.delete("/:id", async (req, res, next) => {
         if (open.hasOpenPlan) return res.status(409).json({ error: "This person has active meal plans. Cancel those under Meal Plans first." });
         if (open.hasOpenBooking) return res.status(409).json({ error: "This person has an event booking in progress. Finish or cancel it under Events first." });
         await erasePersonalData(id);
+        await endSessions(id);
         res.json({ message: "User deleted" });
     } catch (error) { next(error); }
 });

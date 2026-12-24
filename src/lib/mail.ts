@@ -154,7 +154,7 @@ export const sendVerifyEmail = (to: string, name: string, link: string) =>
 
 export const sendPasswordResetEmail = (to: string, token: string, role = "customer") => {
     // The link opens the reset page of the portal this account belongs to.
-    const portalPath = role === "chef" ? "/chef" : role === "admin" ? "/admin" : "";
+    const portalPath = role === "chef" ? "/chef" : role === "admin" ? "/admin" : role === "driver" ? "/driver" : "";
     const resetLink = `${SITE_URL}${portalPath}/reset-password?token=${token}`;
     return sendTemplateEmail("account.password_reset", to, {}, {
         button: { label: "Reset my password", url: resetLink },

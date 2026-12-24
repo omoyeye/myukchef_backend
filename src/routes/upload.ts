@@ -11,9 +11,11 @@ import { eq } from 'drizzle-orm';
 import { db } from '../db';
 import { users } from '../db/schema';
 import { requireAuth } from '../lib/auth';
-import { videoDurationSeconds } from '../lib/videoDuration';
+import { rateLimit } from '../lib/rateLimit';
+import { removeVideoLocation, videoDurationSeconds } from '../lib/videoDuration';
 
 const router = express.Router();
+const uploadLimit = rateLimit(40, 60_000, 'Too many uploads. Please wait a minute and try again.');
 
 // Ensure upload directory exists
 export const UPLOAD_DIR = path.resolve(process.env.UPLOAD_DIR || path.join(process.cwd(), 'uploads'));
@@ -28,8 +30,7 @@ const storage = multer.diskStorage({
         cb(null, uploadDir);
     },
     filename: (req, file, cb) => {
-        const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1e9);
-        cb(null, uniqueSuffix + ALLOWED_TYPES[file.mimetype]);
+        cb(null, `${Date.now()}-${crypto.randomBytes(8).toString('hex')}${ALLOWED_TYPES[file.mimetype]}`);
     }
 });
 
@@ -53,16 +54,18 @@ const upload = multer({
 });
 
 // POST /api/upload
-// Only staff and chefs add images to the site.
-const requireUploader = async (req: express.Request, res: express.Response, next: express.NextFunction) => {
+// Only staff and chefs add images to the site. Drivers may add photos (their proof of delivery).
+const allowRoles = (roles: string[]) => async (req: express.Request, res: express.Response, next: express.NextFunction) => {
     try {
         const [user] = await db.select({ role: users.role }).from(users).where(eq(users.id, req.userId!)).limit(1);
-        if (user?.role !== 'admin' && user?.role !== 'chef') return res.status(403).json({ error: 'Forbidden' });
+        if (!user || !roles.includes(user.role)) return res.status(403).json({ error: 'Forbidden' });
         next();
     } catch (error) { next(error); }
 };
+const requireUploader = allowRoles(['admin', 'chef']);
+const requirePhotoUploader = allowRoles(['admin', 'chef', 'driver']);
 
-router.post('/', requireAuth, requireUploader, upload.single('image'), async (req, res) => {
+router.post('/', uploadLimit, requireAuth, requirePhotoUploader, upload.single('image'), async (req, res, next) => {
     try {
         if (!req.file) {
             return res.status(400).json({ error: 'No file uploaded' });
@@ -71,6 +74,14 @@ router.post('/', requireAuth, requireUploader, upload.single('image'), async (re
         // Phone photos are several megabytes. Each one is turned the right way up, shrunk to a
         // sensible size and saved as WebP, which is usually a tenth of the size.
         let filename = req.file.filename;
+        if (req.file.mimetype === 'image/gif') {
+            // Kept as it is (it may be animated), once we know it really is a GIF.
+            const real = await sharp(req.file.path).metadata().then((m) => m.format === 'gif', () => false);
+            if (!real) {
+                await fs.promises.unlink(req.file.path).catch(() => undefined);
+                return res.status(400).json({ error: "We couldn't read that image. Please try a JPG or PNG." });
+            }
+        }
         if (req.file.mimetype !== 'image/gif') {
             const optimised = `${path.parse(filename).name}.webp`;
             try {
@@ -88,10 +99,7 @@ router.post('/', requireAuth, requireUploader, upload.single('image'), async (re
         // Note: The /uploads prefix matches the static route in index.ts
         const imageUrl = `/uploads/${filename}`;
         res.json({ url: imageUrl });
-    } catch (error: any) {
-        console.error('Upload error:', error);
-        res.status(500).json({ error: error.message || 'Internal server error' });
-    }
+    } catch (error) { next(error); }
 });
 
 // === Kitchen videos ===
@@ -102,7 +110,7 @@ const VIDEO_TYPES: Record<string, string> = { 'video/mp4': '.mp4', 'video/quickt
 const videoUpload = multer({
     storage: multer.diskStorage({
         destination: (_req, _file, cb) => cb(null, uploadDir),
-        filename: (_req, file, cb) => cb(null, `${Date.now()}-${Math.round(Math.random() * 1e9)}${VIDEO_TYPES[file.mimetype]}`),
+        filename: (_req, file, cb) => cb(null, `${Date.now()}-${crypto.randomBytes(8).toString('hex')}${VIDEO_TYPES[file.mimetype]}`),
     }),
     fileFilter: (_req, file, cb) => {
         if (VIDEO_TYPES[file.mimetype]) cb(null, true);
@@ -112,7 +120,7 @@ const videoUpload = multer({
 });
 
 // POST /api/upload/video
-router.post('/video', requireAuth, requireUploader, videoUpload.single('video'), async (req, res, next) => {
+router.post('/video', uploadLimit, requireAuth, requireUploader, videoUpload.single('video'), async (req, res, next) => {
     try {
         if (!req.file) return res.status(400).json({ error: 'No video uploaded' });
         // The length is read from the file itself, so a longer video can't slip through.
@@ -125,6 +133,8 @@ router.post('/video', requireAuth, requireUploader, videoUpload.single('video'),
                     : `Your video is ${Math.round(seconds)} seconds long. Please keep it to one minute.`,
             });
         }
+        // Phones save where a video was filmed. For a chef that's their home, and this file is public.
+        await removeVideoLocation(req.file.path);
         res.json({ url: `/uploads/${req.file.filename}`, seconds: Math.round(seconds) });
     } catch (error) { next(error); }
 });
@@ -188,7 +198,7 @@ const documentUpload = multer({
 });
 
 // POST /api/upload/document: returns a private reference, not a public link
-router.post("/document", requireAuth, requireUploader, documentUpload.single("document"), async (req, res, next) => {
+router.post("/document", uploadLimit, requireAuth, requireUploader, documentUpload.single("document"), async (req, res, next) => {
     try {
         if (!req.file) return res.status(400).json({ error: "No file uploaded" });
         const handle = await fs.promises.open(req.file.path, "r");

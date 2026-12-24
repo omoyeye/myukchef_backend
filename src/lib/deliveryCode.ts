@@ -4,6 +4,7 @@ import { db } from "../db";
 import { orderChefProgress, orders, siteSettings } from "../db/schema";
 import { notifyAdmins } from "./notify";
 import { withTemplate } from "./templates";
+import { logDelivery, type NewEvent } from "./deliveryRecords";
 
 /**
  * Delivery codes, like Uber Eats: the customer gets a 4-digit code and gives it to whoever hands the
@@ -58,11 +59,14 @@ export async function codeForNewOrder(input: { userId: number | null; email: str
 
 const sameCode = (a: string, b: string) => a.length === b.length && crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
 
+/** Whoever is handing the food over and typing the code, for the delivery record. */
+export type Handler = Pick<NewEvent, "by" | "userId" | "driverId" | "at">;
+
 /**
  * Checked before a chef marks their part delivered or collected. Wrong codes count; after five the
  * order locks until a Super Admin looks at it, so the code can't be guessed.
  */
-export async function checkDeliveryCode(order: typeof orders.$inferSelect, chefId: number, entered: unknown) {
+export async function checkDeliveryCode(order: typeof orders.$inferSelect, chefId: number, entered: unknown, who: Handler = { by: "chef" }) {
     if (!order.deliveryCode || order.deliveryCodeWaived) return;
     const [part] = await db.select().from(orderChefProgress).where(and(eq(orderChefProgress.orderId, order.id), eq(orderChefProgress.chefId, chefId))).limit(1);
     if (!part || part.codeVerifiedAt) return;
@@ -71,10 +75,12 @@ export async function checkDeliveryCode(order: typeof orders.$inferSelect, chefI
     if (!code) throw fail(400, "Ask the customer for their 4-digit delivery code.", { needsCode: true });
     if (sameCode(code, order.deliveryCode)) {
         await db.update(orderChefProgress).set({ codeVerifiedAt: new Date() }).where(eq(orderChefProgress.id, part.id));
+        await logDelivery({ orderId: order.id, chefId, type: "code_checked", ...who });
         return;
     }
     const attempts = part.codeAttempts + 1;
     await db.update(orderChefProgress).set({ codeAttempts: attempts }).where(and(eq(orderChefProgress.id, part.id), ne(orderChefProgress.codeAttempts, MAX_ATTEMPTS)));
+    await logDelivery({ orderId: order.id, chefId, type: "wrong_code", ...who, detail: `Wrong try ${attempts} of ${MAX_ATTEMPTS}.${attempts >= MAX_ATTEMPTS ? " The code locked." : ""}` });
     if (attempts >= MAX_ATTEMPTS) {
         await withTemplate("admin.delivery_code_locked", { orderId: order.id }, () =>
             notifyAdmins(`Order #${order.id}: delivery code locked`, "Five wrong delivery codes were entered. Check with the customer, then let the order be completed without the code.", `/admin/orders?order=${order.id}`)).catch(() => undefined);
@@ -85,13 +91,14 @@ export async function checkDeliveryCode(order: typeof orders.$inferSelect, chefI
 }
 
 /** A Super Admin lets an order be completed without the code, with a reason that's kept on record. */
-export async function waiveDeliveryCode(orderId: number, reasonInput: unknown) {
+export async function waiveDeliveryCode(orderId: number, reasonInput: unknown, userId: number | null = null) {
     const reason = typeof reasonInput === "string" ? reasonInput.trim().slice(0, 300) : "";
     if (!reason) throw fail(400, "Say why the code isn't needed, for the record.");
     const [order] = await db.select({ id: orders.id, deliveryCode: orders.deliveryCode }).from(orders).where(eq(orders.id, orderId)).limit(1);
     if (!order) throw fail(404, "Order not found");
     if (!order.deliveryCode) throw fail(400, "This order doesn't need a delivery code.");
     await db.update(orders).set({ deliveryCodeWaived: reason }).where(eq(orders.id, orderId));
+    await logDelivery({ orderId, type: "code_waived", by: "admin", userId, detail: reason });
 }
 
 /** What a chef may know about the code on their part: never the code itself. */

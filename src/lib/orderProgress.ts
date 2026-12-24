@@ -8,7 +8,8 @@ import { getPayoutRules, raiseOrderInvoice, splitPayout, voidOrderInvoices } fro
 import { refundOrder } from "./payments";
 import { rewardReferral } from "./accounts";
 import { getOrderSettings } from "./pricing";
-import { checkDeliveryCode, codeNote } from "./deliveryCode";
+import { checkDeliveryCode, codeNote, type Handler } from "./deliveryCode";
+import { logDelivery } from "./deliveryRecords";
 import { earnLoyalty, returnForOrder } from "./wallet";
 
 /**
@@ -168,7 +169,7 @@ async function tipShare(order: OrderRow, chefId: number) {
 }
 
 /** A chef moves their part of an order one step on, and the customer hears about it straight away. */
-export async function moveChefStage(orderId: number, chefId: number, next: unknown, proof?: unknown, code?: unknown) {
+export async function moveChefStage(orderId: number, chefId: number, next: unknown, proof?: unknown, code?: unknown, who?: Handler) {
     const [order] = await db.select().from(orders).where(eq(orders.id, orderId)).limit(1);
     if (!order) throw Object.assign(new Error("Order not found"), { status: 404 });
     if (order.status === "cancelled") throw Object.assign(new Error("This order was cancelled."), { status: 400 });
@@ -188,7 +189,7 @@ export async function moveChefStage(orderId: number, chefId: number, next: unkno
         throw Object.assign(new Error("Add a photo of the food being handed over, so we can pay you."), { status: 400 });
     }
     // Some orders need the customer's delivery code before they can be marked delivered or collected.
-    if (delivered) await checkDeliveryCode(order, chefId, code);
+    if (delivered) await checkDeliveryCode(order, chefId, code, who);
     // The chef's sales, less MYUKCHEF's commission. Fixed now, so a later change to the rate can't alter it.
     const split = delivered ? splitPayout(await chefShare(orderId, chefId), (await getPayoutRules()).percent) : null;
     const commissionPercent = delivered ? (await getPayoutRules()).percent : null;
@@ -251,6 +252,7 @@ export async function confirmDelivery(orderId: number, viewer: { userId: number 
         await db.update(orderChefProgress)
             .set(received ? { customerConfirmedAt: new Date() } : { customerIssue: redactContactDetails(note) })
             .where(and(eq(orderChefProgress.orderId, order.id), eq(orderChefProgress.chefId, part.chefId)));
+        await logDelivery({ orderId: order.id, chefId: part.chefId, type: received ? "confirmed" : "problem", by: "customer", userId: viewer.userId, detail: received ? null : redactContactDetails(note) });
         // Confirmed: the chef's invoice is raised for them to check and submit.
         if (received && part.progressId) await raiseOrderInvoice(part.progressId).catch((e) => console.error("Invoice failed:", e));
         await withTemplate(received ? "order.confirmed_chef" : "order.problem_chef", { orderId: order.id }, () => notifyChef(
@@ -322,6 +324,8 @@ export async function cancelOrder(order: OrderRow, by: "customer" | "admin") {
     await returnForOrder(order.id);
     await db.update(orders).set({ cancelledBy: by, ...(order.paymentStatus === "awaiting" ? { paymentStatus: "failed" } : {}) }).where(eq(orders.id, order.id));
     await voidOrderInvoices(order.id, `Order #${order.id} was cancelled${refunded ? " and refunded" : ""}, so this invoice won't be paid.`);
+    // Drivers on the order are told they don't need to deliver it.
+    await import("./drivers").then((m) => m.cancelDeliveriesForOrder(order.id)).catch((e) => console.error("Cancelling driver jobs failed:", e));
     // Chefs never saw an unpaid order, so there's nothing to tell them.
     if (order.status !== "awaiting_payment") {
         for (const p of await progressForOrder(order)) {

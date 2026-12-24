@@ -28,7 +28,7 @@ contactRouter.post("/", rateLimit(5, 60_000), async (req, res) => {
         res.json({ message: "Support request sent successfully" });
     } catch (error) {
         if (error instanceof z.ZodError) {
-            return res.status(400).json({ error: error.errors[0].message });
+            return res.status(400).json({ error: error.issues[0]?.message });
         }
         console.error("Support request error:", error);
         res.status(500).json({ error: "Failed to send support request" });
